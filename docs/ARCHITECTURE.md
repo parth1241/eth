@@ -1,36 +1,37 @@
 # Architecture
 
-## Intended data flow
+## Implemented data flow
 
-1. Confirm chain ID 1 and pin the block used by every quote.
-2. Read Aave V3 reserve state, available liquidity, flash-loan availability and live premium.
-3. Discover DEX pools from canonical registries and verify pool/router bytecode.
-4. Obtain executable exact-input quotes for every leg; retain block number and timestamp.
-5. Calculate repayment as principal plus live premium.
-6. Estimate complete transaction gas and convert to the borrow asset.
-7. Reject stale, shallow, unsupported or unprofitable routes.
-8. Simulate the exact receiver call on a pinned Anvil fork.
-9. Persist quotes, simulations and rejection telemetry for the dashboard.
+1. **Safety gate (`src/config/safety.ts`)**: Fails closed unless `SIMULATION_ONLY=true` and `EXECUTION_ENABLED=false` (static config and environment).
+2. **Aave V3 preflight (`src/providers/aave.ts`)**: Confirms chain ID `1`, pins `blockNumber` and `blockTimestampSec`, verifies `PoolAddressesProvider.getPool()` matches the configured Pool, verifies Pool/asset/aToken bytecode and `aToken.UNDERLYING_ASSET_ADDRESS()`, reads configuration flags, available liquidity, and live `FLASHLOAN_PREMIUM_TOTAL()`.
+3. **Deployment & pool verification (`src/providers/uniswap-v3.ts`, `src/providers/uniswap-v2.ts`, `src/providers/verify.ts`)**: Verifies factory, router, and quoter bytecode plus immutable factory/WETH back-links. Discovers pools exclusively via canonical factory calls (`getPool` / `getPair`) and verifies non-zero liquidity/reserves.
+4. **Bounded route discovery (`src/scanner/discovery.ts`)**: Generates bounded 2-leg cross-DEX and 3-leg triangular routes over verified pools and validates leg continuity via `validateRoute`.
+5. **Executable quoting (`src/scanner/scanner.ts`)**: Obtains pinned-block exact-input quotes (`QuoterV2.quoteExactInputSingle` and `UniswapV2Router02.getAmountsOut`), retaining `blockNumber`, `blockTimestampSec`, `quotedAtMs`, `minAmountOut`, and `poolFeeIncludedInOutput: true`.
+6. **Unit-safe profitability (`src/engine/profitability.ts`)**: Derives `ethPriceInQuoteWad` from a verified WETH pool (when needed), computes Aave repayment, converts gas wei conservatively (ceiling division) to quote-token base units, enforces quote age and block lag bounds, evaluates worst-case slippage return, and prevents double-counting pool fees.
+7. **Typed fork simulation (`contracts/FlashArbSimulationReceiver.sol`, `src/execution/routeEncoder.ts`)**: Compiles a strict, non-arbitrary simulation receiver with router and token allowlists, encodes typed `SwapStep[]` calldata, and exercises the exact `flashLoanSimple -> executeOperation` path on a pinned Anvil fork (`test/fork/anvil-simulation.test.ts`).
+8. **Telemetry & dashboard (`src/telemetry/store.ts`, `src/dashboard/server.ts`)**: Persists bigint-safe scan snapshots and rejection telemetry and serves a local read-only web UI (`127.0.0.1:4310`).
 
-## Planned adapters
+## Adapter status (implemented vs. planned)
 
-- Aave V3: reserve state, premium, and receiver callback compatibility.
-- Uniswap V3: pool discovery and Quoter exact-input quotes.
-- Uniswap V4: PoolManager and hook-aware routing; do not treat as V3.
-- Curve: pool-specific quote methods; validate each pool type.
-- Balancer: Vault-based quote and pool validation.
+| Adapter | Status | Notes |
+| --- | --- | --- |
+| Aave V3 | **Implemented** | Reserve state, live premium, `PoolAddressesProvider` check, and `FlashArbSimulationReceiver` callback |
+| Uniswap V3 | **Implemented** | Factory pool discovery across fee tiers, `QuoterV2` exact-input quotes, `SwapRouter02` typed steps |
+| Uniswap V2 | **Implemented** | Factory pair discovery, `Router02.getAmountsOut` quotes, `Router02` typed steps |
+| Uniswap V4 | **Planned** | `PoolManager` and hook-aware routing; do not treat as V3 |
+| Curve | **Planned** | `MetaRegistry` / `RouterNG` pool-specific quote methods; validate each pool type |
+| Balancer V2 | **Planned** | `Vault`-based quote and pool validation |
 
-Do not assume a deployment, pool or router address. Verify using canonical registries and on-chain bytecode.
+Do not assume a deployment, pool, or router address. Verify using canonical registries and on-chain bytecode.
 
-## Future executor security checklist
+## Receiver security invariants (`contracts/FlashArbSimulationReceiver.sol`)
 
-- Only the configured Aave Pool may call the callback.
-- Callback initiator must equal the receiver contract.
-- Strict token and router allowlists.
-- No arbitrary calldata forwarding.
-- Validate every swap leg and enforce minimum output.
-- Require minimum net profit after repayment.
-- Confirm balance covers principal + premium + required profit before approving exact repayment.
-- Add reentrancy protections and tests for unexpected token behavior.
-- Fork-test bad caller, bad initiator, insufficient output, failed repayment and malicious router.
-- Independent security audit before any live use.
+- Only the immutable `AAVE_POOL` may call `executeOperation`.
+- Callback `initiator` must equal `address(this)`.
+- Strict immutable/constructor-configured router and token allowlists.
+- No arbitrary calldata forwarding (only typed `UniswapV3` `exactInputSingle` and `UniswapV2` `swapExactTokensForTokens` calls).
+- Every swap leg validates continuity and enforces balance-delta `minAmountOut`.
+- Confirms post-swap balance covers `amount + premium + minProfit` before approving exact `repayment` to `AAVE_POOL`.
+- Reentrancy lock (`nonReentrant`) and safe approval reset-to-zero pattern.
+- Fork test suite (`test/fork/anvil-simulation.test.ts`) covers bad caller, bad initiator, unallowlisted router, insufficient repayment/profit, and funded exact-path success.
+- Independent security audit is still **required** before any non-research deployment.

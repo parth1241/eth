@@ -9,9 +9,12 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:fork": "RUN_FORK_TESTS=true vitest run test/fork/anvil-simulation.test.ts",
     "test:watch": "vitest",
     "scan:config": "tsx src/cli/config-check.ts",
-    "scan:aave": "tsx src/cli/aave-preflight.ts"
+    "scan:aave": "tsx src/cli/aave-preflight.ts",
+    "scan:live": "tsx src/cli/scan.ts",
+    "dashboard": "tsx src/cli/dashboard.ts"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
@@ -19,6 +22,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
+    "solc": "^0.8.39",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"
