@@ -3,12 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "description": "Simulation-first Ethereum flash-loan arbitrage research scaffold",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "scan:config": "tsx src/cli/config-check.ts"
+    "scan:config": "tsx src/cli/config-check.ts",
+    "scan:aave": "tsx src/cli/aave-preflight.ts"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
