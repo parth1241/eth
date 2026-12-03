@@ -1,0 +1,23 @@
+{
+  "name": "ethereum-flash-arbitrage-lab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Simulation-first Ethereum flash-loan arbitrage research scaffold",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "scan:config": "tsx src/cli/config-check.ts"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "viem": "^2.21.54"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
