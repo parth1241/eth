@@ -104,6 +104,7 @@ export interface AaveReserveSnapshot {
 
 export interface InspectAaveReserveOptions {
   blockNumber?: bigint;
+  expectedChainId?: number;
 }
 
 /** Decodes Aave V3 ReserveConfigurationMap bitmap flags (56=active, 57=frozen, 60=paused, 63=flashLoanEnabled). */
@@ -132,7 +133,7 @@ export async function inspectAaveReserve(
   assertSimulationSafety();
   if (requestedAmount <= 0n) throw new Error("requestedAmount must be positive");
 
-  const chainId = await assertExpectedChain(client);
+  const chainId = await assertExpectedChain(client, options.expectedChainId);
   const blockNumber = options.blockNumber ?? await client.getBlockNumber();
   const block = await client.getBlock({ blockNumber });
   if (!block || block.timestamp <= 0n) {
@@ -237,5 +238,5 @@ export async function inspectAaveReserve(
 export function createEthereumReadClient(rpcUrl: string): PublicClient {
   assertSimulationSafety();
   if (!rpcUrl.trim()) throw new Error("ETHEREUM_RPC_URL is required");
-  return createPublicClient({ chain: mainnet, transport: http(rpcUrl) });
+  return createPublicClient({ chain: mainnet, transport: http(rpcUrl), cacheTime: 0 });
 }

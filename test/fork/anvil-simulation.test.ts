@@ -9,6 +9,7 @@ import {
   createPublicClient,
   createTestClient,
   createWalletClient,
+  encodeDeployData,
   encodeFunctionData,
   http,
   parseAbi,
@@ -29,6 +30,33 @@ import { scanPinnedBlock } from "../../src/scanner/scanner.js";
 const PINNED_FORK_BLOCK = 21_000_000n;
 const FORK_RPC_URL = process.env.FORK_RPC_URL?.trim() ?? "";
 const REQUIRE_FORK = process.env.RUN_FORK_TESTS === "true";
+
+const anvilForkChain = {
+  ...mainnet,
+  id: ethereum.simulationChainId
+} as const;
+
+const erc20Abi = parseAbi([
+  "function approve(address spender, uint256 value) external returns (bool)",
+  "function transfer(address to, uint256 value) external returns (bool)",
+  "function balanceOf(address account) external view returns (uint256)"
+]);
+
+const uniswapV2RouterAbi = [
+  {
+    type: "function",
+    name: "swapExactTokensForTokens",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "amountIn", type: "uint256" },
+      { name: "amountOutMin", type: "uint256" },
+      { name: "path", type: "address[]" },
+      { name: "to", type: "address" },
+      { name: "deadline", type: "uint256" }
+    ],
+    outputs: [{ name: "amounts", type: "uint256[]" }]
+  }
+] as const;
 
 function resolveAnvilPath(): string | null {
   const candidates = ["anvil", join(homedir(), ".foundry/bin/anvil")];
@@ -89,6 +117,8 @@ describe.skipIf(!CAN_RUN_FORK)("Anvil pinned fork simulation", () => {
         FORK_RPC_URL,
         "--fork-block-number",
         PINNED_FORK_BLOCK.toString(),
+        "--chain-id",
+        String(ethereum.simulationChainId),
         "--host",
         "127.0.0.1",
         "--port",
@@ -98,7 +128,11 @@ describe.skipIf(!CAN_RUN_FORK)("Anvil pinned fork simulation", () => {
       { stdio: "pipe" }
     );
 
-    const probeClient = createPublicClient({ chain: mainnet, transport: http(localRpcUrl) });
+    const probeClient = createPublicClient({
+      chain: anvilForkChain,
+      transport: http(localRpcUrl),
+      cacheTime: 0
+    });
     for (let attempt = 0; attempt < 40; attempt++) {
       try {
         const block = await probeClient.getBlockNumber();
@@ -109,7 +143,10 @@ describe.skipIf(!CAN_RUN_FORK)("Anvil pinned fork simulation", () => {
       await delay(250);
     }
 
-    const walletClient = createWalletClient({ chain: mainnet, transport: http(localRpcUrl) });
+    const walletClient = createWalletClient({
+      chain: anvilForkChain,
+      transport: http(localRpcUrl)
+    });
     const accounts = await walletClient.getAddresses();
     if (!accounts[0]) {
       throw new Error("Anvil returned no unlocked simulation accounts");
@@ -133,8 +170,8 @@ describe.skipIf(!CAN_RUN_FORK)("Anvil pinned fork simulation", () => {
     });
 
     const receipt = await probeClient.waitForTransactionReceipt({ hash: deployHash });
-    if (!receipt.contractAddress) {
-      throw new Error("Receiver deployment receipt missing contractAddress");
+    if (!receipt.contractAddress || receipt.status !== "success") {
+      throw new Error("Receiver deployment failed on simulation chain");
     }
     receiverAddress = receipt.contractAddress;
   }, 60_000);
@@ -145,16 +182,76 @@ describe.skipIf(!CAN_RUN_FORK)("Anvil pinned fork simulation", () => {
     }
   });
 
-  it("verifies live Aave/DEX state and enforces repayment, profit, caller, and allowlist invariants at pinned block", async () => {
+  it("blocks receiver deployment on chainId 1 (Ethereum Mainnet)", async () => {
+    const port = await getFreePort();
+    const mainnetSimUrl = `http://127.0.0.1:${port}`;
+    const mainnetChainAnvil = spawn(
+      ANVIL_BIN!,
+      ["--chain-id", "1", "--host", "127.0.0.1", "--port", String(port), "--silent"],
+      { stdio: "pipe" }
+    );
+
+    try {
+      const pub = createPublicClient({ chain: mainnet, transport: http(mainnetSimUrl), cacheTime: 0 });
+      for (let attempt = 0; attempt < 30; attempt++) {
+        try {
+          await pub.getChainId();
+          break;
+        } catch {
+          await delay(100);
+        }
+      }
+
+      const wallet = createWalletClient({ chain: mainnet, transport: http(mainnetSimUrl) });
+      const [acct] = await wallet.getAddresses();
+      const compiled = compileSimulationReceiver();
+      const deployArgs = [
+        canonicalProtocols.aaveV3.pool,
+        acct!,
+        [canonicalProtocols.uniswapV3.swapRouter02],
+        [ethereum.usdc, canonicalProtocols.weth9]
+      ] as const;
+
+      await expect(
+        pub.call({
+          account: acct!,
+          data: encodeDeployData({
+            abi: compiled.abi,
+            bytecode: compiled.bytecode,
+            args: [...deployArgs]
+          })
+        })
+      ).rejects.toThrow();
+
+      const deployTx = await wallet.deployContract({
+        account: acct!,
+        abi: compiled.abi,
+        bytecode: compiled.bytecode,
+        args: [...deployArgs]
+      });
+      const deployReceipt = await pub.waitForTransactionReceipt({ hash: deployTx });
+      expect(deployReceipt.status).toBe("reverted");
+    } finally {
+      if (!mainnetChainAnvil.killed) {
+        mainnetChainAnvil.kill("SIGTERM");
+      }
+    }
+  }, 30_000);
+
+  it("enforces negative invariants and executes an unsubsidized profitable arbitrage on pinned fork", async () => {
     const publicClient = createPublicClient({
-      chain: mainnet,
-      transport: http(localRpcUrl),
+      chain: anvilForkChain,
+      transport: http(localRpcUrl, { timeout: 30_000 }),
       cacheTime: 0
     });
     const testClient = createTestClient({
-      chain: mainnet,
+      chain: anvilForkChain,
       mode: "anvil",
-      transport: http(localRpcUrl)
+      transport: http(localRpcUrl, { timeout: 30_000 })
+    });
+    const walletClient = createWalletClient({
+      chain: anvilForkChain,
+      transport: http(localRpcUrl, { timeout: 30_000 })
     });
     const compiled = compileSimulationReceiver();
 
@@ -163,10 +260,12 @@ describe.skipIf(!CAN_RUN_FORK)("Anvil pinned fork simulation", () => {
     const receiverCode = await publicClient.getCode({ address: receiverAddress, blockNumber: deployBlock });
     expect(receiverCode && receiverCode !== "0x").toBe(true);
 
-    const report = await scanPinnedBlock(publicClient, {
+    const baselineReport = await scanPinnedBlock(publicClient, {
       borrowAsset: ethereum.usdc,
       borrowAmount,
       blockNumber: PINNED_FORK_BLOCK,
+      currentBlockNumber: PINNED_FORK_BLOCK,
+      allowedChainId: ethereum.simulationChainId,
       tokens,
       discoveryBounds: {
         maxPoolsPerPair: 2,
@@ -179,17 +278,17 @@ describe.skipIf(!CAN_RUN_FORK)("Anvil pinned fork simulation", () => {
       maxQuoteAgeMs: 60_000
     });
 
-    expect(report.blockNumber).toBe(PINNED_FORK_BLOCK);
-    expect(report.aaveSnapshot.isFlashLoanReady).toBe(true);
-    expect(report.verifiedDeployments.length).toBe(2);
-    expect(report.verifiedPools.length).toBeGreaterThan(0);
+    expect(baselineReport.blockNumber).toBe(PINNED_FORK_BLOCK);
+    expect(baselineReport.aaveSnapshot.isFlashLoanReady).toBe(true);
+    expect(baselineReport.verifiedDeployments.length).toBe(2);
+    expect(baselineReport.verifiedPools.length).toBeGreaterThan(0);
 
-    const quotedRoute = report.evaluatedRoutes.find((r) => r.quote !== undefined)?.quote;
-    expect(quotedRoute).toBeDefined();
+    const unsubsidizedQuote = baselineReport.evaluatedRoutes.find((r) => r.quote !== undefined)?.quote;
+    expect(unsubsidizedQuote).toBeDefined();
 
     // 1. Exact encoded call fails when repayment / minimum profit conditions are not met on unsubsidized spread.
     const strictEncoded = encodeRouteSimulationCall({
-      quote: quotedRoute!,
+      quote: unsubsidizedQuote!,
       minProfit: borrowAmount,
       receiverAbi: compiled.abi,
       maxQuoteAgeMs: 60_000
@@ -271,49 +370,141 @@ describe.skipIf(!CAN_RUN_FORK)("Anvil pinned fork simulation", () => {
       })
     ).rejects.toThrow();
 
-    // 5. Exercise full exact Aave flashLoanSimple -> executeOperation -> repayment success path
-    //    when the receiver holds enough USDC buffer to cover swap fees + premium + minProfit.
-    const aTokenUsdcHolder = report.aaveSnapshot.aToken;
-    const erc20TransferAbi = parseAbi([
-      "function transfer(address to, uint256 value) external returns (bool)",
-      "function balanceOf(address account) external view returns (uint256)"
-    ]);
+    // 5. Genuine unsubsidized profitable arbitrage test:
+    //    Confirm receiver starts with ZERO USDC, move an external pool price via a separate trader swap,
+    //    and prove the swaps independently repay principal + premium + minProfit with zero subsidy.
+    const initialReceiverBalance = await publicClient.readContract({
+      address: ethereum.usdc,
+      abi: erc20Abi,
+      functionName: "balanceOf",
+      args: [receiverAddress],
+      blockNumber: deployBlock
+    });
+    expect(initialReceiverBalance).toBe(0n);
 
-    const premium = (borrowAmount * report.aaveSnapshot.flashLoanPremiumBps + 9_999n) / 10_000n;
-    const shortfall =
-      quotedRoute!.amountOut < borrowAmount + premium
-        ? borrowAmount + premium - quotedRoute!.amountOut
-        : 0n;
-    const desiredMinProfit = 500_000n; // 0.5 USDC
-    const topUpBuffer = shortfall + desiredMinProfit + 20_000_000n;
-
+    // An external trader (ownerAddress, NOT the receiver) buys WETH on Uniswap V2,
+    // creating a real price discrepancy relative to Uniswap V3 without subsidizing the receiver.
+    const aTokenUsdcHolder = baselineReport.aaveSnapshot.aToken;
+    const marketMoveUsdc = 500_000_000_000n; // 500,000 USDC
     await testClient.impersonateAccount({ address: aTokenUsdcHolder });
     await testClient.setBalance({ address: aTokenUsdcHolder, value: 10n ** 18n });
-    const walletClient = createWalletClient({ chain: mainnet, transport: http(localRpcUrl) });
-    const fundHash = await walletClient.writeContract({
+    const whaleFundHash = await walletClient.writeContract({
       account: aTokenUsdcHolder,
       address: ethereum.usdc,
-      abi: erc20TransferAbi,
+      abi: erc20Abi,
       functionName: "transfer",
-      args: [receiverAddress, topUpBuffer]
+      args: [ownerAddress, marketMoveUsdc]
     });
-    const fundReceipt = await publicClient.waitForTransactionReceipt({ hash: fundHash });
-    expect(fundReceipt.status).toBe("success");
+    const whaleFundReceipt = await publicClient.waitForTransactionReceipt({ hash: whaleFundHash });
+    expect(whaleFundReceipt.status).toBe("success");
     await testClient.stopImpersonatingAccount({ address: aTokenUsdcHolder });
 
-    const fundedEncoded = encodeRouteSimulationCall({
-      quote: quotedRoute!,
+    const approveRouterHash = await walletClient.writeContract({
+      account: ownerAddress,
+      address: ethereum.usdc,
+      abi: erc20Abi,
+      functionName: "approve",
+      args: [canonicalProtocols.uniswapV2.router02, marketMoveUsdc]
+    });
+    await publicClient.waitForTransactionReceipt({ hash: approveRouterHash });
+
+    const latestForkBlock = await publicClient.getBlock();
+    const dislocationSwapHash = await walletClient.writeContract({
+      account: ownerAddress,
+      address: canonicalProtocols.uniswapV2.router02,
+      abi: uniswapV2RouterAbi,
+      functionName: "swapExactTokensForTokens",
+      args: [
+        marketMoveUsdc,
+        1n,
+        [ethereum.usdc, canonicalProtocols.weth9],
+        ownerAddress,
+        latestForkBlock.timestamp + 300n
+      ]
+    });
+    const dislocationReceipt = await publicClient.waitForTransactionReceipt({ hash: dislocationSwapHash });
+    expect(dislocationReceipt.status).toBe("success");
+
+    const dislocatedBlock = dislocationReceipt.blockNumber;
+    const desiredMinProfit = 1_000_000n; // $1.00 USDC net profit after repayment
+
+    // Verify receiver still holds 0 USDC before executing the flash-loan arbitrage.
+    const balanceRightBeforeArb = await publicClient.readContract({
+      address: ethereum.usdc,
+      abi: erc20Abi,
+      functionName: "balanceOf",
+      args: [receiverAddress],
+      blockNumber: dislocatedBlock
+    });
+    expect(balanceRightBeforeArb).toBe(0n);
+
+    const arbScan = await scanPinnedBlock(publicClient, {
+      borrowAsset: ethereum.usdc,
+      borrowAmount,
+      blockNumber: dislocatedBlock,
+      allowedChainId: ethereum.simulationChainId,
+      tokens,
+      discoveryBounds: {
+        maxPoolsPerPair: 3,
+        maxCrossDexRoutes: 12,
+        maxTriangularRoutes: 0,
+        requireDistinctDexForCrossDex: false
+      },
+      simulationTarget: {
+        receiverAddress,
+        ownerAddress,
+        receiverAbi: compiled.abi,
+        blockNumber: dislocatedBlock
+      },
+      slippageBps: 50n,
+      minProfit: desiredMinProfit,
+      maxQuoteAgeMs: 60_000
+    });
+
+    const winningRoute = arbScan.evaluatedRoutes
+      .filter((r) => r.accepted && r.quote && r.profitability)
+      .sort((a, b) => (b.profitability!.netProfit > a.profitability!.netProfit ? 1 : -1))[0];
+    expect(winningRoute).toBeDefined();
+    expect(winningRoute!.gasEstimationSource).toBe("eth_estimateGas");
+
+    const winningEncoded = encodeRouteSimulationCall({
+      quote: winningRoute!.quote!,
       minProfit: desiredMinProfit,
       receiverAbi: compiled.abi,
       maxQuoteAgeMs: 60_000
     });
-    const simResult = await simulateEncodedRouteCall(
+
+    // Verify eth_call succeeds at dislocatedBlock with minProfit enforced, then execute on fork.
+    await simulateEncodedRouteCall(
       publicClient,
       receiverAddress,
       ownerAddress,
-      fundedEncoded,
-      fundReceipt.blockNumber
+      winningEncoded,
+      dislocatedBlock
     );
-    expect(simResult).toBeDefined();
-  }, 60_000);
+
+    // Execute full flashLoanSimple -> executeOperation -> swap -> repayment transaction on the local simulation chain.
+    const execHash = await walletClient.sendTransaction({
+      account: ownerAddress,
+      to: receiverAddress,
+      data: winningEncoded.calldata,
+      gas: winningRoute!.quote!.totalGasEstimate
+    });
+    const execReceipt = await publicClient.waitForTransactionReceipt({ hash: execHash });
+    expect(execReceipt.status).toBe("success");
+
+    // Verify full-route gas estimate covered actual transaction gasUsed.
+    expect(winningRoute!.quote!.totalGasEstimate).toBeGreaterThanOrEqual(execReceipt.gasUsed);
+
+    // Verify receiver independently earned >= desiredMinProfit from swaps with zero subsidy.
+    const finalReceiverBalance = await publicClient.readContract({
+      address: ethereum.usdc,
+      abi: erc20Abi,
+      functionName: "balanceOf",
+      args: [receiverAddress],
+      blockNumber: execReceipt.blockNumber
+    });
+    const actualBalanceGain = finalReceiverBalance - balanceRightBeforeArb;
+    expect(actualBalanceGain).toBeGreaterThanOrEqual(desiredMinProfit);
+  }, 90_000);
 });

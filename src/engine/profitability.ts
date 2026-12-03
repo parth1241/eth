@@ -158,6 +158,9 @@ export function evaluateProfitability(input: ProfitabilityInput): ProfitabilityR
         : 0n;
     worstCaseNetProfit = input.minQuotedReturn - worstCaseFee - repaymentAmount - gasCostQuote;
     passesWorstCaseSlippage = worstCaseNetProfit > input.minProfit;
+    if (!passesWorstCaseSlippage) {
+      reasons.push("worst-case net profit after slippage does not exceed configured minimum");
+    }
   }
 
   const result: ProfitabilityResult = {

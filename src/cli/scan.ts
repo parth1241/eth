@@ -24,7 +24,7 @@ async function main(): Promise<void> {
   store.recordScan(report);
 
   console.log("Ethereum Flash Arbitrage — Read-Only Scan");
-  console.log(`Pinned block: ${report.blockNumber} (timestamp ${report.blockTimestampSec})`);
+  console.log(`Pinned block: ${report.blockNumber} | Head block: ${report.headBlockNumber} (lag ${report.blockLag}, timestamp ${report.blockTimestampSec})`);
   console.log(`Aave V3 ready: ${report.aaveSnapshot.isFlashLoanReady} (premium ${report.aaveSnapshot.flashLoanPremiumBps} bps)`);
   console.log(`Verified deployments: ${report.verifiedDeployments.map((d) => d.dex).join(", ")}`);
   console.log(`Verified pools: ${report.verifiedPools.length}`);

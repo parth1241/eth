@@ -1,4 +1,5 @@
 import type { Address, PublicClient } from "viem";
+import { ethereum } from "../config/ethereum.js";
 import { canonicalProtocols } from "../config/protocols.js";
 import { assertSimulationSafety } from "../config/safety.js";
 import { tokens as defaultTokens, type TokenConfig } from "../config/tokens.js";
@@ -7,6 +8,11 @@ import {
   evaluateProfitability,
   type ProfitabilityResult
 } from "../engine/profitability.js";
+import {
+  estimateFullRouteSimulationGas,
+  type GasEstimationSource,
+  type SimulationGasTarget
+} from "../execution/gasEstimator.js";
 import { inspectAaveReserve, type AaveReserveSnapshot } from "../providers/aave.js";
 import type {
   DexQuoteProvider,
@@ -25,6 +31,7 @@ export interface EvaluatedRoute {
   route: CandidateRoute;
   quote?: RouteQuoteRecord;
   profitability?: ProfitabilityResult;
+  gasEstimationSource?: GasEstimationSource;
   accepted: boolean;
   rejectionReasons: string[];
 }
@@ -32,6 +39,8 @@ export interface EvaluatedRoute {
 export interface ScanReport {
   chainId: number;
   blockNumber: bigint;
+  headBlockNumber: bigint;
+  blockLag: bigint;
   blockTimestampSec: bigint;
   scannedAtMs: number;
   borrowAsset: Address;
@@ -52,6 +61,10 @@ export interface ScanOptions {
   borrowAsset: Address;
   borrowAmount: bigint;
   blockNumber?: bigint;
+  /** Optional chain head block override for deterministic unit tests (otherwise fetched live from RPC). */
+  currentBlockNumber?: bigint;
+  /** Expected chain ID: 1 for Ethereum Mainnet read-only scanning, or 31337 for local Anvil simulation. */
+  allowedChainId?: number;
   tokens?: readonly TokenConfig[];
   providers?: readonly DexQuoteProvider[];
   discoveryBounds?: Partial<RouteDiscoveryBounds>;
@@ -63,12 +76,11 @@ export interface ScanOptions {
   maxFeePerGasWei?: bigint;
   /** Optional override for ETH price in quote token WAD (if omitted, quoted from verified WETH->borrowAsset pool). */
   ethPriceInQuoteWad?: bigint;
-  /** Gas overhead for flashLoanSimple callback & repayment beyond swap legs. */
-  flashLoanGasOverhead?: bigint;
+  /** Optional deployed simulation receiver target for live eth_estimateGas measurements. */
+  simulationTarget?: SimulationGasTarget;
   nowMs?: number;
 }
 
-const DEFAULT_FLASH_LOAN_OVERHEAD_GAS = 120_000n;
 const ONE_WETH = 10n ** 18n;
 
 async function resolveEthPriceInQuoteWad(
@@ -79,6 +91,7 @@ async function resolveEthPriceInQuoteWad(
   blockNumber: bigint,
   blockTimestampSec: bigint,
   slippageBps: bigint,
+  expectedChainId: number,
   nowMs: number
 ): Promise<bigint> {
   if (addressesEqual(borrowToken.address, canonicalProtocols.weth9)) {
@@ -106,6 +119,7 @@ async function resolveEthPriceInQuoteWad(
         blockNumber,
         blockTimestampSec,
         slippageBps,
+        expectedChainId,
         nowMs
       });
       if (quote.amountOut > 0n) {
@@ -121,13 +135,14 @@ async function resolveEthPriceInQuoteWad(
 
 /**
  * Runs a read-only, block-pinned scan across Aave V3 and verified DEX providers.
- * Enforces simulation-only safety boundaries and fails closed on missing/inconsistent state.
+ * Compares quote block against the live chain head and estimates full-route simulation gas.
  */
 export async function scanPinnedBlock(
   client: PublicClient,
   options: ScanOptions
 ): Promise<ScanReport> {
   const safety = assertSimulationSafety();
+  const expectedChainId = options.allowedChainId ?? ethereum.chainId;
   const tokenList = options.tokens ?? defaultTokens;
   const borrowToken = tokenList.find(
     (t) => t.enabledForScanning && addressesEqual(t.address, options.borrowAsset)
@@ -140,15 +155,12 @@ export async function scanPinnedBlock(
   const minProfit = options.minProfit ?? 0n;
   const maxQuoteAgeMs = options.maxQuoteAgeMs ?? 15_000;
   const maxBlockLag = options.maxBlockLag ?? 2n;
-  const flashLoanGasOverhead = options.flashLoanGasOverhead ?? DEFAULT_FLASH_LOAN_OVERHEAD_GAS;
   const nowMs = options.nowMs ?? Date.now();
 
-  const aaveSnapshot = await inspectAaveReserve(
-    client,
-    borrowToken.address,
-    options.borrowAmount,
-    options.blockNumber !== undefined ? { blockNumber: options.blockNumber } : {}
-  );
+  const aaveSnapshot = await inspectAaveReserve(client, borrowToken.address, options.borrowAmount, {
+    ...(options.blockNumber !== undefined ? { blockNumber: options.blockNumber } : {}),
+    expectedChainId
+  });
   const { blockNumber, blockTimestampSec, chainId } = aaveSnapshot;
 
   const providers = options.providers ?? [uniswapV3Provider, uniswapV2Provider];
@@ -158,7 +170,7 @@ export async function scanPinnedBlock(
 
   // Verify protocol deployments against canonical registries and bytecode.
   const verifiedDeployments = await Promise.all(
-    providers.map((provider) => provider.verifyDeployment(client, blockNumber))
+    providers.map((provider) => provider.verifyDeployment(client, blockNumber, expectedChainId))
   );
 
   // Discover verified pools across enabled token pairs.
@@ -189,6 +201,7 @@ export async function scanPinnedBlock(
       blockNumber,
       blockTimestampSec,
       slippageBps,
+      expectedChainId,
       nowMs
     );
 
@@ -206,7 +219,13 @@ export async function scanPinnedBlock(
   if (!aaveSnapshot.flashLoanEnabled) aaveFailureReasons.push("Aave flash loans disabled for reserve");
   if (!aaveSnapshot.requestedAmountAvailable) aaveFailureReasons.push("Insufficient Aave reserve liquidity");
 
-  const evaluatedRoutes: EvaluatedRoute[] = [];
+  // Quote all candidate routes at the pinned block first, then verify freshness against live chain head.
+  const pendingEvaluations: Array<{
+    route: CandidateRoute;
+    rejectionReasons: string[];
+    routeQuote?: RouteQuoteRecord;
+    gasEstimateResult?: Awaited<ReturnType<typeof estimateFullRouteSimulationGas>>;
+  }> = [];
 
   for (const route of candidateRoutes) {
     const rejectionReasons: string[] = [...aaveFailureReasons];
@@ -234,6 +253,7 @@ export async function scanPinnedBlock(
           blockNumber,
           blockTimestampSec,
           slippageBps,
+          expectedChainId,
           nowMs
         });
         legQuotes.push(legQuote);
@@ -247,22 +267,16 @@ export async function scanPinnedBlock(
     }
 
     if (quoteFailed || legQuotes.length !== route.legs.length) {
-      evaluatedRoutes.push({
-        route,
-        accepted: false,
-        rejectionReasons
-      });
+      pendingEvaluations.push({ route, rejectionReasons });
       continue;
     }
 
-    const totalGasEstimate =
-      legQuotes.reduce((acc, q) => acc + q.gasEstimate, 0n) + flashLoanGasOverhead;
     const quotedOut = legQuotes[legQuotes.length - 1]!.amountOut;
     const minOut = computeMinAmountOut(quotedOut, slippageBps);
     const poolFeeIncludedInOutput = legQuotes.every((q) => q.poolFeeIncludedInOutput);
     const quotedAtMs = Math.min(...legQuotes.map((q) => q.quotedAtMs));
 
-    const routeQuote: RouteQuoteRecord = {
+    const prelimQuote: RouteQuoteRecord = {
       chainId,
       blockNumber,
       blockTimestampSec,
@@ -275,46 +289,80 @@ export async function scanPinnedBlock(
       minAmountOut: minOut,
       slippageBps,
       poolFeeIncludedInOutput,
-      totalGasEstimate,
+      totalGasEstimate: 0n,
       legs: legQuotes
     };
 
+    const gasEstimateResult = await estimateFullRouteSimulationGas({
+      routeQuote: prelimQuote,
+      ...(options.simulationTarget ? { client, simulationTarget: options.simulationTarget } : {}),
+      nowMs,
+      maxQuoteAgeMs
+    });
+
+    pendingEvaluations.push({
+      route,
+      rejectionReasons,
+      routeQuote: {
+        ...prelimQuote,
+        totalGasEstimate: gasEstimateResult.gasUnits
+      },
+      gasEstimateResult
+    });
+  }
+
+  // Compare pinned quote block against actual latest chain head (never against itself).
+  const headBlockNumber = options.currentBlockNumber ?? await client.getBlockNumber();
+  const blockLag = headBlockNumber - blockNumber;
+
+  const evaluatedRoutes: EvaluatedRoute[] = pendingEvaluations.map((entry) => {
+    if (!entry.routeQuote || !entry.gasEstimateResult) {
+      return {
+        route: entry.route,
+        accepted: false,
+        rejectionReasons: entry.rejectionReasons
+      };
+    }
+
     const profitability = evaluateProfitability({
       borrowedAmount: options.borrowAmount,
-      quotedReturn: quotedOut,
-      minQuotedReturn: minOut,
-      quoteIncludesPoolFees: poolFeeIncludedInOutput,
+      quotedReturn: entry.routeQuote.amountOut,
+      minQuotedReturn: entry.routeQuote.minAmountOut,
+      quoteIncludesPoolFees: entry.routeQuote.poolFeeIncludedInOutput,
       flashLoanPremiumBps: aaveSnapshot.flashLoanPremiumBps,
-      gasUnits: totalGasEstimate,
+      gasUnits: entry.gasEstimateResult.gasUnits,
       maxFeePerGasWei,
       ethPriceInQuoteWad,
       quoteTokenDecimals: borrowToken.decimals,
       minProfit,
       maxQuoteAgeMs,
-      quoteTimestampMs: quotedAtMs,
+      quoteTimestampMs: entry.routeQuote.quotedAtMs,
       nowMs,
       quoteBlockNumber: blockNumber,
-      currentBlockNumber: blockNumber,
+      currentBlockNumber: headBlockNumber,
       maxBlockLag
     });
 
-    rejectionReasons.push(...profitability.rejectionReasons);
+    const rejectionReasons = [...entry.rejectionReasons, ...profitability.rejectionReasons];
     const accepted = rejectionReasons.length === 0 && profitability.isProfitable;
 
-    evaluatedRoutes.push({
-      route,
-      quote: routeQuote,
+    return {
+      route: entry.route,
+      quote: entry.routeQuote,
       profitability,
+      gasEstimationSource: entry.gasEstimateResult.source,
       accepted,
       rejectionReasons
-    });
-  }
+    };
+  });
 
   const acceptedCount = evaluatedRoutes.filter((r) => r.accepted).length;
 
   return {
     chainId,
     blockNumber,
+    headBlockNumber,
+    blockLag,
     blockTimestampSec,
     scannedAtMs: nowMs,
     borrowAsset: borrowToken.address,

@@ -1,5 +1,6 @@
 import type { Address, PublicClient } from "viem";
 import { ethereum } from "../config/ethereum.js";
+import { assertSimulationSafety } from "../config/safety.js";
 
 export const ZERO_ADDRESS: Address = "0x0000000000000000000000000000000000000000";
 
@@ -11,11 +12,23 @@ export function isZeroAddress(address: Address): boolean {
   return addressesEqual(address, ZERO_ADDRESS);
 }
 
-/** Ensures the connected RPC matches Ethereum Mainnet (chainId 1). */
-export async function assertExpectedChain(client: PublicClient): Promise<number> {
+/**
+ * Ensures the connected RPC matches either Ethereum Mainnet (1) for read-only scanning
+ * or the dedicated local Anvil simulation chain (31337) when simulation-only is enforced.
+ */
+export async function assertExpectedChain(
+  client: PublicClient,
+  expectedChainId: number = ethereum.chainId
+): Promise<number> {
+  if (expectedChainId !== ethereum.chainId && expectedChainId !== ethereum.simulationChainId) {
+    throw new Error(`Unsupported expectedChainId: ${expectedChainId}`);
+  }
+  if (expectedChainId === ethereum.simulationChainId) {
+    assertSimulationSafety();
+  }
   const chainId = await client.getChainId();
-  if (chainId !== ethereum.chainId) {
-    throw new Error(`Wrong chain: expected ${ethereum.chainId}, received ${chainId}`);
+  if (chainId !== expectedChainId) {
+    throw new Error(`Wrong chain: expected ${expectedChainId}, received ${chainId}`);
   }
   return chainId;
 }

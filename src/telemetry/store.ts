@@ -13,6 +13,8 @@ export type JsonValue =
 export interface SerializedScanReport {
   chainId: number;
   blockNumber: string;
+  headBlockNumber: string;
+  blockLag: string;
   blockTimestampSec: string;
   scannedAtMs: number;
   borrowAsset: string;

@@ -106,10 +106,11 @@ function matchesTokenPair(tokenA: Address, tokenB: Address, token0: Address, tok
  */
 export async function verifyUniswapV2Deployment(
   client: PublicClient,
-  blockNumber: bigint
+  blockNumber: bigint,
+  expectedChainId?: number
 ): Promise<VerifiedProtocolDeployment> {
   assertSimulationSafety();
-  const chainId = await assertExpectedChain(client);
+  const chainId = await assertExpectedChain(client, expectedChainId);
   const { factory, router02 } = canonicalProtocols.uniswapV2;
 
   await Promise.all([
@@ -237,7 +238,7 @@ export async function quoteUniswapV2ExactInput(
     throw new Error(`Pair ${pool.poolAddress} does not match requested tokens`);
   }
 
-  const chainId = await assertExpectedChain(client);
+  const chainId = await assertExpectedChain(client, request.expectedChainId);
   const { router02, feeBps } = canonicalProtocols.uniswapV2;
 
   const amounts = await client.readContract({

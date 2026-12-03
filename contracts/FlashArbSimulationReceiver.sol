@@ -42,10 +42,13 @@ interface IUniswapV2Router02Minimal {
 
 /**
  * @title FlashArbSimulationReceiver
- * @notice Simulation-only Aave V3 flash-loan receiver with strict router and token allowlists.
+ * @notice Simulation-only Aave V3 flash-loan receiver restricted to local Anvil test chain (31337).
+ *         Cannot be deployed or executed on Ethereum Mainnet (chainId 1).
  *         Never executes arbitrary calldata; supports only typed Uniswap V3 and V2 swap steps.
  */
 contract FlashArbSimulationReceiver {
+    uint256 public constant SIMULATION_CHAIN_ID = 31337;
+
     enum DexKind {
         UniswapV3,
         UniswapV2
@@ -60,6 +63,8 @@ contract FlashArbSimulationReceiver {
         uint256 minAmountOut;
     }
 
+    error MainnetExecutionForbidden(uint256 chainId);
+    error SimulationChainOnly(uint256 chainId, uint256 expectedChainId);
     error NotOwner();
     error CallerNotAavePool(address caller);
     error InvalidInitiator(address initiator);
@@ -88,12 +93,20 @@ contract FlashArbSimulationReceiver {
         locked = 1;
     }
 
+    function _requireSimulationChain() private view {
+        if (block.chainid == 1) revert MainnetExecutionForbidden(block.chainid);
+        if (block.chainid != SIMULATION_CHAIN_ID) {
+            revert SimulationChainOnly(block.chainid, SIMULATION_CHAIN_ID);
+        }
+    }
+
     constructor(
         address aavePool,
         address owner,
         address[] memory initialRouters,
         address[] memory initialTokens
     ) {
+        _requireSimulationChain();
         require(aavePool != address(0), "ZERO_POOL");
         require(owner != address(0), "ZERO_OWNER");
         AAVE_POOL = aavePool;
@@ -115,6 +128,7 @@ contract FlashArbSimulationReceiver {
         SwapStep[] calldata steps,
         uint256 minProfit
     ) external {
+        _requireSimulationChain();
         if (msg.sender != OWNER) revert NotOwner();
         if (!allowedTokens[asset]) revert TokenNotAllowlisted(asset);
         if (steps.length < 2) revert InvalidStepCount();
@@ -130,9 +144,13 @@ contract FlashArbSimulationReceiver {
         address initiator,
         bytes calldata params
     ) external nonReentrant returns (bool) {
+        _requireSimulationChain();
         if (msg.sender != AAVE_POOL) revert CallerNotAavePool(msg.sender);
         if (initiator != address(this)) revert InvalidInitiator(initiator);
         if (!allowedTokens[asset]) revert TokenNotAllowlisted(asset);
+
+        // Exclude any pre-existing receiver balance so subsidies can never count toward repayment or profit.
+        uint256 balanceBeforeLoan = IERC20Minimal(asset).balanceOf(address(this)) - amount;
 
         (SwapStep[] memory steps, uint256 minProfit) = abi.decode(params, (SwapStep[], uint256));
         if (steps.length < 2) revert InvalidStepCount();
@@ -191,11 +209,13 @@ contract FlashArbSimulationReceiver {
 
         uint256 repayment = amount + premium;
         uint256 finalBalance = IERC20Minimal(asset).balanceOf(address(this));
-        if (finalBalance < repayment) {
-            revert InsufficientRepayment(finalBalance, repayment);
+        uint256 requiredBalance = balanceBeforeLoan + repayment;
+        if (finalBalance < requiredBalance) {
+            uint256 tradeProceeds = finalBalance > balanceBeforeLoan ? finalBalance - balanceBeforeLoan : 0;
+            revert InsufficientRepayment(tradeProceeds, repayment);
         }
 
-        uint256 netProfit = finalBalance - repayment;
+        uint256 netProfit = finalBalance - requiredBalance;
         if (netProfit < minProfit) {
             revert InsufficientProfit(netProfit, minProfit);
         }

@@ -5,10 +5,11 @@ import {
   type Hex,
   type PublicClient
 } from "viem";
+import { ethereum } from "../config/ethereum.js";
 import { canonicalProtocols } from "../config/protocols.js";
 import { assertSimulationSafety } from "../config/safety.js";
 import type { RouteQuoteRecord } from "../providers/types.js";
-import { addressesEqual } from "../providers/verify.js";
+import { addressesEqual, assertExpectedChain } from "../providers/verify.js";
 
 export interface EncodedSwapStep {
   dexKind: 0 | 1;
@@ -131,8 +132,8 @@ export function encodeRouteSimulationCall(
 }
 
 /**
- * Executes a read-only eth_call simulation of the encoded route against a fork or pinned node.
- * Throws if the contract reverts (e.g. insufficient output, repayment, or profit).
+ * Executes a read-only eth_call simulation of the encoded route against the local simulation chain (31337).
+ * Refuses to execute on Ethereum Mainnet (chainId 1) and throws if the contract reverts.
  */
 export async function simulateEncodedRouteCall(
   client: PublicClient,
@@ -142,6 +143,7 @@ export async function simulateEncodedRouteCall(
   blockNumber?: bigint
 ): Promise<Hex> {
   assertSimulationSafety();
+  await assertExpectedChain(client, ethereum.simulationChainId);
   const { data } = await client.call({
     to: receiverAddress,
     account: ownerAddress,

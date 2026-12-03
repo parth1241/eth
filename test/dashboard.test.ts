@@ -12,6 +12,8 @@ function sampleScanReport(): ScanReport {
   return {
     chainId: 1,
     blockNumber: 21_000_000n,
+    headBlockNumber: 21_000_000n,
+    blockLag: 0n,
     blockTimestampSec: 1_730_000_000n,
     scannedAtMs: 1_730_000_000_000,
     borrowAsset: ethereum.usdc,

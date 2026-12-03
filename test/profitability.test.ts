@@ -65,8 +65,8 @@ describe("evaluateProfitability", () => {
     expect(result.isProfitable).toBe(true);
   });
 
-  it("evaluates worst-case slippage return and block freshness", () => {
-    const result = evaluateProfitability({
+  it("evaluates worst-case slippage return, rejects when worstCaseNetProfit <= minProfit, and checks block freshness", () => {
+    const staleBlock = evaluateProfitability({
       ...base,
       quotedReturn: 110_000_000n,
       minQuotedReturn: 105_000_000n,
@@ -74,10 +74,11 @@ describe("evaluateProfitability", () => {
       currentBlockNumber: 21_000_005n,
       maxBlockLag: 2n
     });
-    expect(result.isProfitable).toBe(false);
-    expect(result.rejectionReasons).toContain("quote block is stale");
+    expect(staleBlock.isProfitable).toBe(false);
+    expect(staleBlock.rejectionReasons).toContain("quote block is stale");
 
-    const fresh = evaluateProfitability({
+    // Quoted return is profitable, but minQuotedReturn after slippage results in a loss.
+    const failsSlippage = evaluateProfitability({
       ...base,
       quotedReturn: 110_000_000n,
       minQuotedReturn: 105_000_000n,
@@ -85,9 +86,39 @@ describe("evaluateProfitability", () => {
       currentBlockNumber: 21_000_001n,
       maxBlockLag: 2n
     });
-    expect(fresh.isProfitable).toBe(true);
-    expect(fresh.passesWorstCaseSlippage).toBe(false);
-    expect(fresh.worstCaseNetProfit).toBe(105_000_000n - 100_050_000n - 6_000_000n);
+    expect(failsSlippage.isProfitable).toBe(false);
+    expect(failsSlippage.passesWorstCaseSlippage).toBe(false);
+    expect(failsSlippage.worstCaseNetProfit).toBe(105_000_000n - 100_050_000n - 6_000_000n);
+    expect(failsSlippage.rejectionReasons).toContain(
+      "worst-case net profit after slippage does not exceed configured minimum"
+    );
+
+    // Boundary: worstCaseNetProfit === minProfit must still be rejected.
+    // repayment (100_050_000) + gas (6_000_000) + minProfit (1_000) = 106_051_000
+    const atBoundary = evaluateProfitability({
+      ...base,
+      quotedReturn: 110_000_000n,
+      minQuotedReturn: 106_051_000n,
+      quoteBlockNumber: 21_000_000n,
+      currentBlockNumber: 21_000_001n,
+      maxBlockLag: 2n
+    });
+    expect(atBoundary.worstCaseNetProfit).toBe(1_000n);
+    expect(atBoundary.passesWorstCaseSlippage).toBe(false);
+    expect(atBoundary.isProfitable).toBe(false);
+
+    // Above boundary: worstCaseNetProfit === minProfit + 1n is accepted.
+    const aboveBoundary = evaluateProfitability({
+      ...base,
+      quotedReturn: 110_000_000n,
+      minQuotedReturn: 106_051_001n,
+      quoteBlockNumber: 21_000_000n,
+      currentBlockNumber: 21_000_001n,
+      maxBlockLag: 2n
+    });
+    expect(aboveBoundary.worstCaseNetProfit).toBe(1_001n);
+    expect(aboveBoundary.passesWorstCaseSlippage).toBe(true);
+    expect(aboveBoundary.isProfitable).toBe(true);
   });
 
   it("rejects stale quotes", () => {

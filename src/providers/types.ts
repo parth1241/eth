@@ -40,6 +40,7 @@ export interface QuoteRequest {
   blockNumber: bigint;
   blockTimestampSec: bigint;
   slippageBps: bigint;
+  expectedChainId?: number;
   nowMs?: number;
 }
 
@@ -85,7 +86,11 @@ export interface RouteQuoteRecord {
 
 export interface DexQuoteProvider {
   readonly dexId: DexId;
-  verifyDeployment(client: PublicClient, blockNumber: bigint): Promise<VerifiedProtocolDeployment>;
+  verifyDeployment(
+    client: PublicClient,
+    blockNumber: bigint,
+    expectedChainId?: number
+  ): Promise<VerifiedProtocolDeployment>;
   discoverPools(
     client: PublicClient,
     tokenA: Address,

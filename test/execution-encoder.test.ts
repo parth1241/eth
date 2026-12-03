@@ -1,8 +1,16 @@
 import { describe, expect, it } from "vitest";
+import type { PublicClient } from "viem";
 import { ethereum } from "../src/config/ethereum.js";
 import { canonicalProtocols } from "../src/config/protocols.js";
 import { compileSimulationReceiver } from "../src/execution/compiler.js";
-import { encodeRouteSimulationCall } from "../src/execution/routeEncoder.js";
+import {
+  estimateCalibratedRouteGas,
+  estimateFullRouteSimulationGas
+} from "../src/execution/gasEstimator.js";
+import {
+  encodeRouteSimulationCall,
+  simulateEncodedRouteCall
+} from "../src/execution/routeEncoder.js";
 import type { RouteQuoteRecord } from "../src/providers/types.js";
 
 const sampleQuote: RouteQuoteRecord = {
@@ -118,5 +126,50 @@ describe("Solidity receiver compiler & typed route encoder", () => {
         nowMs: 105_000
       })
     ).toThrow("Unverified Uniswap V3 router");
+  });
+
+  it("refuses receiver simulation on chainId 1 and supports calibrated vs eth_estimateGas gas estimation", async () => {
+    const { abi } = compileSimulationReceiver();
+    const encoded = encodeRouteSimulationCall({
+      quote: sampleQuote,
+      minProfit: 100_000n,
+      receiverAbi: abi,
+      nowMs: 105_000
+    });
+
+    const mainnetClient = {
+      getChainId: async () => 1,
+      call: async () => ({ data: "0x" })
+    } as unknown as PublicClient;
+
+    await expect(
+      simulateEncodedRouteCall(
+        mainnetClient,
+        "0x1111111111111111111111111111111111111111",
+        "0x2222222222222222222222222222222222222222",
+        encoded
+      )
+    ).rejects.toThrow("Wrong chain: expected 31337, received 1");
+
+    const calibrated = estimateCalibratedRouteGas(sampleQuote.legs, encoded.calldata);
+    expect(calibrated).toBeGreaterThan(500_000n);
+
+    const mockSimClient = {
+      estimateGas: async () => 420_000n
+    } as unknown as PublicClient;
+
+    const measured = await estimateFullRouteSimulationGas({
+      routeQuote: sampleQuote,
+      client: mockSimClient,
+      simulationTarget: {
+        receiverAddress: "0x1111111111111111111111111111111111111111",
+        ownerAddress: "0x2222222222222222222222222222222222222222",
+        receiverAbi: abi
+      },
+      nowMs: 105_000
+    });
+    expect(measured.source).toBe("eth_estimateGas");
+    expect(measured.measuredGas).toBe(420_000n);
+    expect(measured.gasUnits).toBe(441_000n);
   });
 });
