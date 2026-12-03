@@ -33,9 +33,37 @@ Additional commands (require `ETHEREUM_RPC_URL` or `FORK_RPC_URL` in `.env`):
 ```bash
 npm run scan:aave      # Read-only Aave V3 reserve preflight
 npm run scan:live      # Read-only pinned-block scan + telemetry persistence
-npm run test:fork      # Anvil fork integration tests pinned to block 21,000,000
+npm run test:fork      # Anvil fork integration tests pinned to block 21,000,000 (chainId 31337)
 npm run dashboard      # Local simulation telemetry web UI (127.0.0.1:4310)
 ```
+
+## Fork Integration Testing
+
+Normal CI ([ci.yml](.github/workflows/ci.yml)) runs `npm run typecheck`, `npm test`, and `npm run scan:config` offline without any RPC credentials. Fork integration tests (`test/fork/anvil-simulation.test.ts`) are excluded from `npm test` by default and run via `npm run test:fork`.
+
+### Local Setup
+
+1. Install Foundry (`anvil`) if not already installed:
+   ```bash
+   ~/.foundry/bin/foundryup
+   ```
+2. Set an archive-capable Ethereum Mainnet HTTPS RPC URL as `FORK_RPC_URL` in `.env` (keep `SIMULATION_ONLY=true` and `EXECUTION_ENABLED=false`).
+3. Run the pinned fork suite:
+   ```bash
+   npm run test:fork
+   ```
+
+The fork harness spawns a local Anvil node pinned to block `21,000,000` with **`--chain-id 31337`** (never Mainnet `1`), verifies `FlashArbSimulationReceiver` rejects deployment on `chainId 1`, verifies caller/initiator/router/token/profitability revert invariants, and executes an end-to-end `flashLoanSimple -> executeOperation -> Uniswap swap -> repayment` transaction on local chain `31337`.
+
+### Manual GitHub Actions Workflow
+
+You can trigger fork tests in GitHub Actions via **Actions -> Fork Integration Tests** ([fork-tests.yml](.github/workflows/fork-tests.yml)). Add an archive Mainnet RPC URL as the `FORK_RPC_URL` repository secret; the workflow installs Node.js 20 and Foundry, runs `npm run test:fork`, and uploads `fork-test.log` as an artifact.
+
+### Synthetic Fork Profitability vs. Real Market Profitability
+
+The fork integration test intentionally executes a separate external trader swap on Uniswap V2 (`500,000 USDC -> WETH`) **before** running the scanner so that a real on-chain price discrepancy exists between Uniswap V2 and Uniswap V3 on the local fork. The receiver itself starts with `0 USDC` (zero subsidy) and proves that its swaps independently repay principal + Aave's 5 bps premium + minimum profit.
+
+By contrast, on live Ethereum Mainnet (`npm run scan:live`), public DEX pools are continuously arbitraged by MEV searchers. Naive 2-leg and 3-leg routes across public pools typically yield **negative** net profit after swap fees, AMM price impact, Aave flash-loan premium, and gas—which the scanner honestly rejects (`accepted: 0`). Passing the synthetic fork test validates execution and accounting correctness, **not** live Mainnet profitability.
 
 ## Safety requirements
 
