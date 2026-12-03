@@ -8,6 +8,7 @@ const base = {
   gasUnits: 200_000n,
   maxFeePerGasWei: 10_000_000_000n,
   ethPriceInQuoteWad: 3_000n * 10n ** 18n,
+  quoteTokenDecimals: 6,
   minProfit: 1_000n,
   maxQuoteAgeMs: 5_000,
   quoteTimestampMs: 10_000,
@@ -15,11 +16,11 @@ const base = {
 };
 
 describe("evaluateProfitability", () => {
-  it("accounts for premium and gas", () => {
+  it("accounts for Aave premium and converts gas to USDC base units", () => {
     const result = evaluateProfitability(base);
-    expect(result.grossAfterRepayment).toBe(299_950n);
+    expect(result.grossAfterRepayment).toBe(250_000n);
     expect(result.estimatedGasCostInQuote).toBe(6_000_000n);
-    expect(result.netProfit).toBe(-5_700_050n);
+    expect(result.netProfit).toBe(-5_750_000n);
     expect(result.isProfitable).toBe(false);
   });
   it("rejects stale quotes", () => {
@@ -27,5 +28,9 @@ describe("evaluateProfitability", () => {
   });
   it("rejects future-dated quotes", () => {
     expect(evaluateProfitability({ ...base, quoteTimestampMs: 99_000 }).rejectionReasons).toContain("quote timestamp is in the future");
+  });
+  it("rejects invalid decimal configuration", () => {
+    expect(evaluateProfitability({ ...base, quoteTokenDecimals: 19 }).rejectionReasons)
+      .toContain("quote token decimals must be an integer between 0 and 18");
   });
 });
