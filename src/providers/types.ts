@@ -30,11 +30,21 @@ export interface VerifiedPool {
   liquidityMetric0: bigint;
   /** Reserve1 (V2) or sqrtPriceX96 (V3). */
   liquidityMetric1: bigint;
-  /** Effective token0 depth in token0 base units (reserve0 for V2; virtual active reserve0 for V3). */
+  /** Effective token0 depth in token0 base units (V2 constant-product reserve0; V3 active-tick APPROXIMATION ONLY). */
   effectiveReserve0?: bigint;
-  /** Effective token1 depth in token1 base units (reserve1 for V2; virtual active reserve1 for V3). */
+  /** Effective token1 depth in token1 base units (V2 constant-product reserve1; V3 active-tick APPROXIMATION ONLY). */
   effectiveReserve1?: bigint;
-  /** Chainlink-normalized bottleneck USD depth scaled by 1e18 (2 * min(side0Usd, side1Usd)). */
+  /** Uniswap V3 current tick from slot0(). */
+  v3Tick?: number;
+  /** Uniswap V3 tick spacing from pool.tickSpacing(). */
+  v3TickSpacing?: number;
+  /** Approximate token0 sellable before leaving the active tick-spacing band [tickLower, tickUpper]. */
+  v3ActiveRangeToken0Capacity?: bigint;
+  /** Approximate token1 sellable before leaving the active tick-spacing band [tickLower, tickUpper]. */
+  v3ActiveRangeToken1Capacity?: bigint;
+  /** Explicitly flags whether reserve numbers are concentrated-liquidity approximations rather than constant-product depth. */
+  liquidityApproximationNote?: string;
+  /** Chainlink-normalized approximate bottleneck USD depth scaled by 1e18 (screening hint only, not guaranteed executable depth). */
   normalizedDepthUsdWad?: bigint;
   blockNumber: bigint;
 }
@@ -72,6 +82,10 @@ export interface LegQuoteRecord {
   poolFeeIncludedInOutput: boolean;
   feeTierPpm?: number;
   feeBps: number;
+  /** Number of initialized tick boundaries crossed during Uniswap V3 QuoterV2 simulation. */
+  v3InitializedTicksCrossed?: number;
+  /** Post-swap sqrtPriceX96 returned by Uniswap V3 QuoterV2. */
+  v3SqrtPriceX96After?: bigint;
   gasEstimate: bigint;
 }
 

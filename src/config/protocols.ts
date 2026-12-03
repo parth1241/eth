@@ -24,9 +24,24 @@ export interface CanonicalProtocolAddresses {
     readonly feeBps: number;
   };
   readonly chainlink: {
-    readonly ethUsd: { readonly address: Address; readonly maxStalenessSec: bigint };
-    readonly usdcUsd: { readonly address: Address; readonly maxStalenessSec: bigint };
-    readonly daiUsd: { readonly address: Address; readonly maxStalenessSec: bigint };
+    readonly ethUsd: {
+      readonly address: Address;
+      readonly description: string;
+      readonly decimals: number;
+      readonly maxStalenessSec: bigint;
+    };
+    readonly usdcUsd: {
+      readonly address: Address;
+      readonly description: string;
+      readonly decimals: number;
+      readonly maxStalenessSec: bigint;
+    };
+    readonly daiUsd: {
+      readonly address: Address;
+      readonly description: string;
+      readonly decimals: number;
+      readonly maxStalenessSec: bigint;
+    };
   };
 }
 
@@ -56,14 +71,20 @@ export const canonicalProtocols: CanonicalProtocolAddresses = {
   chainlink: {
     ethUsd: {
       address: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+      description: "ETH / USD",
+      decimals: 8,
       maxStalenessSec: 3_600n
     },
     usdcUsd: {
       address: "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6",
+      description: "USDC / USD",
+      decimals: 8,
       maxStalenessSec: 86_400n
     },
     daiUsd: {
       address: "0xAed0c38402a5d19df6E4c03F4E2DceD6e29c1ee9",
+      description: "DAI / USD",
+      decimals: 8,
       maxStalenessSec: 3_600n
     }
   }

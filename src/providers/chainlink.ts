@@ -50,6 +50,8 @@ export interface ChainlinkFeedRegistryEntry {
   symbol: string;
   tokenAddress: Address;
   feedAddress: Address;
+  expectedDescription: string;
+  expectedDecimals: number;
   maxStalenessSec: bigint;
 }
 
@@ -58,18 +60,24 @@ const CANONICAL_TOKEN_USD_FEEDS: readonly ChainlinkFeedRegistryEntry[] = [
     symbol: "WETH",
     tokenAddress: canonicalProtocols.weth9,
     feedAddress: canonicalProtocols.chainlink.ethUsd.address,
+    expectedDescription: canonicalProtocols.chainlink.ethUsd.description,
+    expectedDecimals: canonicalProtocols.chainlink.ethUsd.decimals,
     maxStalenessSec: canonicalProtocols.chainlink.ethUsd.maxStalenessSec
   },
   {
     symbol: "USDC",
     tokenAddress: ethereum.usdc,
     feedAddress: canonicalProtocols.chainlink.usdcUsd.address,
+    expectedDescription: canonicalProtocols.chainlink.usdcUsd.description,
+    expectedDecimals: canonicalProtocols.chainlink.usdcUsd.decimals,
     maxStalenessSec: canonicalProtocols.chainlink.usdcUsd.maxStalenessSec
   },
   {
     symbol: "DAI",
     tokenAddress: "0x6B175474E89094C44Da98b954EedeAC495271d0F",
     feedAddress: canonicalProtocols.chainlink.daiUsd.address,
+    expectedDescription: canonicalProtocols.chainlink.daiUsd.description,
+    expectedDecimals: canonicalProtocols.chainlink.daiUsd.decimals,
     maxStalenessSec: canonicalProtocols.chainlink.daiUsd.maxStalenessSec
   }
 ];
@@ -139,11 +147,16 @@ export async function readChainlinkPriceFeed(
   ]);
 
   const decimals = Number(decimalsRaw);
-  if (!Number.isInteger(decimals) || decimals <= 0 || decimals > 18) {
-    throw new Error(`Invalid Chainlink feed decimals (${decimals}) for ${registered.feedAddress}`);
+  if (!Number.isInteger(decimals) || decimals !== registered.expectedDecimals) {
+    throw new Error(
+      `Invalid Chainlink feed decimals (${decimals}) for ${registered.feedAddress}; expected ${registered.expectedDecimals}`
+    );
   }
-  if (!description.trim()) {
-    throw new Error(`Chainlink feed ${registered.feedAddress} returned empty description`);
+  const normalizedDescription = description.trim();
+  if (normalizedDescription !== registered.expectedDescription) {
+    throw new Error(
+      `Chainlink feed ${registered.feedAddress} description mismatch: expected "${registered.expectedDescription}", got "${normalizedDescription}"`
+    );
   }
 
   const [roundId, answer, , updatedAt, answeredInRound] = roundData;
@@ -161,12 +174,12 @@ export async function readChainlinkPriceFeed(
   if (updatedAt <= 0n) {
     throw new Error(`Chainlink feed ${registered.feedAddress} returned non-positive updatedAt`);
   }
-  if (updatedAt > blockTimestampSec + 300n) {
+  if (updatedAt > blockTimestampSec) {
     throw new Error(
-      `Chainlink feed ${registered.feedAddress} updatedAt (${updatedAt}) is ahead of block timestamp (${blockTimestampSec})`
+      `Chainlink feed ${registered.feedAddress} updatedAt (${updatedAt}) is in the future relative to block timestamp (${blockTimestampSec})`
     );
   }
-  if (blockTimestampSec > updatedAt && blockTimestampSec - updatedAt > maxStalenessSec) {
+  if (blockTimestampSec - updatedAt > maxStalenessSec) {
     throw new Error(
       `Chainlink feed ${registered.feedAddress} is stale: age ${blockTimestampSec - updatedAt}s > max ${maxStalenessSec}s`
     );

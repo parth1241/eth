@@ -16,6 +16,7 @@ function mockChainlinkClient(overrides: Partial<{
   roundId: bigint;
   answeredInRound: bigint;
   decimals: number;
+  descriptionOverride: string;
   missingCodeFor: Address;
 }> = {}): PublicClient {
   const nowSec = 1_730_000_000n;
@@ -36,7 +37,13 @@ function mockChainlinkClient(overrides: Partial<{
     }) => {
       const addr = address.toLowerCase();
       if (functionName === "decimals") return overrides.decimals ?? 8;
-      if (functionName === "description") return "ETH / USD";
+      if (functionName === "description") {
+        if (overrides.descriptionOverride !== undefined) return overrides.descriptionOverride;
+        if (addr === canonicalProtocols.chainlink.ethUsd.address.toLowerCase()) return "ETH / USD";
+        if (addr === canonicalProtocols.chainlink.usdcUsd.address.toLowerCase()) return "USDC / USD";
+        if (addr === canonicalProtocols.chainlink.daiUsd.address.toLowerCase()) return "DAI / USD";
+        return "";
+      }
       if (functionName === "latestRoundData") {
         const roundId = overrides.roundId ?? 100n;
         const answeredInRound = overrides.answeredInRound ?? roundId;
@@ -68,7 +75,7 @@ describe("Chainlink price feed validation and ETH/quote oracle", () => {
   const blockNumber = 21_000_000n;
   const blockTimestampSec = 1_730_000_000n;
 
-  it("computes WAD ETH/quote prices for USDC, DAI, and WETH identity", async () => {
+  it("computes WAD ETH/quote prices for USDC, DAI, WETH identity, and USDC depeg scenarios", async () => {
     const client = mockChainlinkClient({ ethAnswer: 3_200_00000000n, usdcAnswer: 1_00000000n });
 
     const usdcRes = await resolveChainlinkEthPriceInQuoteWad(
@@ -80,6 +87,19 @@ describe("Chainlink price feed validation and ETH/quote oracle", () => {
     expect(usdcRes.source).toBe("chainlink");
     expect(usdcRes.ethPriceInQuoteWad).toBe(3_200n * 10n ** 18n);
 
+    // USDC depeg to $0.95 -> 1 ETH ($3,000) is worth 3,000 / 0.95 = 3,157.8947... USDC
+    const usdcDepegClient = mockChainlinkClient({
+      ethAnswer: 3_000_00000000n,
+      usdcAnswer: 95_000000n
+    });
+    const usdcDepegRes = await resolveChainlinkEthPriceInQuoteWad(
+      usdcDepegClient,
+      usdcToken,
+      blockNumber,
+      blockTimestampSec
+    );
+    expect(usdcDepegRes.ethPriceInQuoteWad).toBe((3_000_00000000n * 10n ** 18n) / 95_000000n);
+
     const wethRes = await resolveChainlinkEthPriceInQuoteWad(
       client,
       wethToken,
@@ -89,7 +109,7 @@ describe("Chainlink price feed validation and ETH/quote oracle", () => {
     expect(wethRes.source).toBe("weth-identity");
     expect(wethRes.ethPriceInQuoteWad).toBe(10n ** 18n);
 
-    // Accounts for stablecoin depeg when converting ETH -> DAI
+    // Accounts for DAI depeg when converting ETH -> DAI
     const depegClient = mockChainlinkClient({ ethAnswer: 3_000_00000000n, daiAnswer: 99_000_000n });
     const daiRes = await resolveChainlinkEthPriceInQuoteWad(
       depegClient,
@@ -100,7 +120,7 @@ describe("Chainlink price feed validation and ETH/quote oracle", () => {
     expect(daiRes.ethPriceInQuoteWad).toBe((3_000_00000000n * 10n ** 26n) / (99_000_000n * 10n ** 8n));
   });
 
-  it("rejects unverified feeds, missing bytecode, stale data, non-positive answers, and incomplete rounds", async () => {
+  it("rejects unverified feeds, description/decimals mismatches, missing bytecode, future/stale updatedAt, non-positive answers, and incomplete rounds", async () => {
     const feedAddr = canonicalProtocols.chainlink.ethUsd.address;
 
     await expect(
@@ -114,12 +134,39 @@ describe("Chainlink price feed validation and ETH/quote oracle", () => {
 
     await expect(
       readChainlinkPriceFeed(
+        mockChainlinkClient({ descriptionOverride: "BTC / USD" }),
+        feedAddr,
+        blockNumber,
+        blockTimestampSec
+      )
+    ).rejects.toThrow("description mismatch");
+
+    await expect(
+      readChainlinkPriceFeed(
+        mockChainlinkClient({ decimals: 6 }),
+        feedAddr,
+        blockNumber,
+        blockTimestampSec
+      )
+    ).rejects.toThrow("expected 8");
+
+    await expect(
+      readChainlinkPriceFeed(
         mockChainlinkClient({ missingCodeFor: feedAddr }),
         feedAddr,
         blockNumber,
         blockTimestampSec
       )
     ).rejects.toThrow("no bytecode");
+
+    await expect(
+      readChainlinkPriceFeed(
+        mockChainlinkClient({ ethUpdatedAt: blockTimestampSec + 1n }),
+        feedAddr,
+        blockNumber,
+        blockTimestampSec
+      )
+    ).rejects.toThrow("in the future");
 
     await expect(
       readChainlinkPriceFeed(
@@ -141,20 +188,20 @@ describe("Chainlink price feed validation and ETH/quote oracle", () => {
 
     await expect(
       readChainlinkPriceFeed(
+        mockChainlinkClient({ ethAnswer: -100n }),
+        feedAddr,
+        blockNumber,
+        blockTimestampSec
+      )
+    ).rejects.toThrow("non-positive answer");
+
+    await expect(
+      readChainlinkPriceFeed(
         mockChainlinkClient({ roundId: 50n, answeredInRound: 49n }),
         feedAddr,
         blockNumber,
         blockTimestampSec
       )
     ).rejects.toThrow("round incomplete");
-
-    await expect(
-      readChainlinkPriceFeed(
-        mockChainlinkClient({ decimals: 0 }),
-        feedAddr,
-        blockNumber,
-        blockTimestampSec
-      )
-    ).rejects.toThrow("Invalid Chainlink feed decimals");
   });
 });

@@ -29,26 +29,34 @@ async function main(): Promise<void> {
   console.log(`Aave V3 ready: ${report.aaveSnapshot.isFlashLoanReady} (premium ${report.aaveSnapshot.flashLoanPremiumBps} bps)`);
   console.log(`Verified deployments: ${report.verifiedDeployments.map((d) => d.dex).join(", ")}`);
   console.log(`Verified pools (ranked by normalized depth): ${report.verifiedPools.length}`);
-  console.log(`Evaluated routes: ${report.evaluatedRoutes.length} (accepted: ${report.acceptedCount}, rejected: ${report.rejectedCount})`);
+  console.log(`Evaluated routes: ${report.evaluatedRoutes.length} (accepted: ${report.acceptedCount}, marketRejected: ${report.marketRejectedCount}, technicalFailures: ${report.technicalFailureCount})`);
 
   for (const item of report.evaluatedRoutes) {
     const out = item.quote ? `${formatUnits(item.quote.amountOut, ethereum.usdcDecimals)} USDC` : "n/a";
+    const worst = item.profitability?.worstCaseNetProfit !== undefined
+      ? `${formatUnits(item.profitability.worstCaseNetProfit, ethereum.usdcDecimals)} USDC`
+      : "n/a";
     const gas = item.profitability
       ? `${formatUnits(item.profitability.estimatedGasCostInQuote, ethereum.usdcDecimals)} USDC`
       : "n/a";
     const net = item.profitability ? `${formatUnits(item.profitability.netProfit, ethereum.usdcDecimals)} USDC` : "n/a";
     const diag = item.diagnostics;
-    const impact = diag ? `${Number(diag.routePriceImpactBps) / 100}%` : "n/a";
+    const det = diag?.sizeDeteriorationBps !== undefined ? `${Number(diag.sizeDeteriorationBps) / 100}%` : "n/a";
     const causes = diag && diag.diagnosticCauses.length > 0 ? diag.diagnosticCauses.join(",") : "none";
     const spreadDelta = diag?.spreadAndFeesDelta !== undefined
       ? `${formatUnits(diag.spreadAndFeesDelta, ethereum.usdcDecimals)} USDC`
       : "n/a";
-    const impactLoss = diag?.priceImpactLoss !== undefined
-      ? `${formatUnits(diag.priceImpactLoss, ethereum.usdcDecimals)} USDC`
+    const detLoss = diag?.sizeDeteriorationLoss !== undefined
+      ? `${formatUnits(diag.sizeDeteriorationLoss, ethereum.usdcDecimals)} USDC`
       : "n/a";
+    const statusLabel = item.accepted
+      ? "ACCEPT"
+      : diag?.outcomeKind === "technical-failure"
+        ? "TECH-FAIL"
+        : "REJECT";
 
     console.log(
-      `- [${item.accepted ? "ACCEPT" : "REJECT"}] ${item.route.id} | out=${out} | impact=${impact} | spread+fees=${spreadDelta} | impactLoss=${impactLoss} | gas=${gas} | net=${net} | causes=[${causes}]` +
+      `- [${statusLabel}] ${item.route.id} | out=${out} | sizeDet=${det} | probeDelta=${spreadDelta} | detLoss=${detLoss} | gas=${gas} (${item.gasEstimationSource ?? "n/a"}) | net=${net} | worstNet=${worst} | causes=[${causes}]` +
         (item.rejectionReasons.length > 0 ? ` | reasons=${item.rejectionReasons.join("; ")}` : "")
     );
   }

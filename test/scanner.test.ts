@@ -41,7 +41,11 @@ function mockClientForScanner(): PublicClient {
         addr === canonicalProtocols.chainlink.daiUsd.address.toLowerCase()
       ) {
         if (functionName === "decimals") return 8;
-        if (functionName === "description") return "USD";
+        if (functionName === "description") {
+          return addr === canonicalProtocols.chainlink.usdcUsd.address.toLowerCase()
+            ? "USDC / USD"
+            : "DAI / USD";
+        }
         if (functionName === "latestRoundData") {
           return [100n, 1_00000000n, 1_729_999_900n, 1_729_999_950n, 100n];
         }
@@ -354,8 +358,296 @@ describe("scanPinnedBlock", () => {
     // 1% size ($1,000) is profitable (~$96), while 100% size ($100,000) loses money to price impact.
     expect(v3ToV2.sizeEvaluations![0]!.isProfitable).toBe(true);
     expect(v3ToV2.sizeEvaluations![2]!.isProfitable).toBe(false);
-    expect(v3ToV2.diagnostics?.diagnosticCauses).toContain("price-impact");
-    expect(v3ToV2.diagnostics?.routePriceImpactBps).toBeGreaterThan(4_000n);
+    expect(v3ToV2.diagnostics?.diagnosticCauses).toContain("size-deterioration");
+    expect(v3ToV2.diagnostics?.sizeDeteriorationBps).toBeGreaterThan(4_000n);
+  });
+
+  it("classifies RPC quote errors as rpc-provider-error rather than insufficient-liquidity and ranks profitable quotes first", async () => {
+    const rpcFailV3: DexQuoteProvider = {
+      dexId: "uniswap-v3",
+      verifyDeployment: async () => ({
+        chainId: 1,
+        blockNumber: 21_000_000n,
+        dex: "uniswap-v3",
+        factory: canonicalProtocols.uniswapV3.factory,
+        router: canonicalProtocols.uniswapV3.swapRouter02,
+        quoter: canonicalProtocols.uniswapV3.quoterV2,
+        verifiedAtMs: 1_730_000_000_000
+      }),
+      discoverPools: async (_c, tokenA, tokenB, blockNumber): Promise<VerifiedPool[]> => {
+        if (
+          (addressesEqual(tokenA, ethereum.usdc) && addressesEqual(tokenB, canonicalProtocols.weth9)) ||
+          (addressesEqual(tokenB, ethereum.usdc) && addressesEqual(tokenA, canonicalProtocols.weth9))
+        ) {
+          return [{
+            dex: "uniswap-v3",
+            poolAddress: V3_USDC_WETH,
+            factory: canonicalProtocols.uniswapV3.factory,
+            routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+            token0: ethereum.usdc,
+            token1: canonicalProtocols.weth9,
+            feeTierPpm: 100,
+            feeBps: 1,
+            rawLiquidityMetricKind: "v3-active-liquidity",
+            liquidityMetric0: 100n,
+            liquidityMetric1: 1n,
+            effectiveReserve0: 50_000_000_000n,
+            effectiveReserve1: 16n * 10n ** 18n,
+            blockNumber
+          }];
+        }
+        return [];
+      },
+      quoteExactInput: async () => {
+        throw new Error("HttpRequestError: 429 Too Many Requests");
+      }
+    };
+
+    const report = await scanPinnedBlock(mockClientForScanner(), {
+      borrowAsset: ethereum.usdc,
+      borrowAmount: 100_000_000_000n,
+      tokens,
+      providers: [rpcFailV3],
+      discoveryBounds: {
+        requireDistinctDexForCrossDex: false,
+        maxPoolsPerPair: 4,
+        maxCrossDexRoutes: 4,
+        maxTriangularRoutes: 0
+      },
+      nowMs: 1_730_000_000_000
+    });
+    expect(report.verifiedPools).toHaveLength(1);
+
+    const v2Provider: DexQuoteProvider = {
+      dexId: "uniswap-v2",
+      verifyDeployment: async () => ({
+        chainId: 1,
+        blockNumber: 21_000_000n,
+        dex: "uniswap-v2",
+        factory: canonicalProtocols.uniswapV2.factory,
+        router: canonicalProtocols.uniswapV2.router02,
+        verifiedAtMs: 1_730_000_000_000
+      }),
+      discoverPools: async (_c, tokenA, tokenB, blockNumber): Promise<VerifiedPool[]> => {
+        if (
+          (addressesEqual(tokenA, ethereum.usdc) && addressesEqual(tokenB, canonicalProtocols.weth9)) ||
+          (addressesEqual(tokenB, ethereum.usdc) && addressesEqual(tokenA, canonicalProtocols.weth9))
+        ) {
+          return [{
+            dex: "uniswap-v2",
+            poolAddress: V2_PAIR_ADDR,
+            factory: canonicalProtocols.uniswapV2.factory,
+            routerAddress: canonicalProtocols.uniswapV2.router02,
+            token0: ethereum.usdc,
+            token1: canonicalProtocols.weth9,
+            feeBps: 30,
+            rawLiquidityMetricKind: "v2-reserves",
+            liquidityMetric0: 500_000_000_000n,
+            liquidityMetric1: 166n * 10n ** 18n,
+            effectiveReserve0: 500_000_000_000n,
+            effectiveReserve1: 166n * 10n ** 18n,
+            blockNumber
+          }];
+        }
+        return [];
+      },
+      quoteExactInput: async (_c, pool, req) => ({
+        chainId: 1,
+        blockNumber: req.blockNumber,
+        blockTimestampSec: req.blockTimestampSec,
+        quotedAtMs: req.nowMs ?? 1_730_000_000_000,
+        routeId: req.routeId,
+        legIndex: req.legIndex,
+        dex: "uniswap-v2",
+        poolAddress: pool.poolAddress,
+        routerAddress: pool.routerAddress,
+        tokenIn: req.tokenIn,
+        tokenOut: req.tokenOut,
+        amountIn: req.amountIn,
+        amountOut: req.amountIn,
+        minAmountOut: req.amountIn,
+        slippageBps: req.slippageBps,
+        poolFeeIncludedInOutput: true,
+        feeBps: 30,
+        gasEstimate: 110_000n
+      })
+    };
+
+    const crossReport = await scanPinnedBlock(mockClientForScanner(), {
+      borrowAsset: ethereum.usdc,
+      borrowAmount: 100_000_000_000n,
+      tokens,
+      providers: [rpcFailV3, v2Provider],
+      nowMs: 1_730_000_000_000
+    });
+    expect(crossReport.technicalFailureCount).toBe(2);
+    expect(crossReport.marketRejectedCount).toBe(0);
+    for (const r of crossReport.evaluatedRoutes) {
+      expect(r.diagnostics?.outcomeKind).toBe("technical-failure");
+      expect(r.diagnostics?.diagnosticCauses).toEqual(["rpc-provider-error"]);
+      expect(r.diagnostics?.diagnosticCauses).not.toContain("insufficient-liquidity");
+    }
+  });
+
+  it("ranks routes using actual executable quotes so lower-liquidity fee tiers can win on better quotes", async () => {
+    const multiTierV3: DexQuoteProvider = {
+      dexId: "uniswap-v3",
+      verifyDeployment: async () => ({
+        chainId: 1,
+        blockNumber: 21_000_000n,
+        dex: "uniswap-v3",
+        factory: canonicalProtocols.uniswapV3.factory,
+        router: canonicalProtocols.uniswapV3.swapRouter02,
+        quoter: canonicalProtocols.uniswapV3.quoterV2,
+        verifiedAtMs: 1_730_000_000_000
+      }),
+      discoverPools: async (_c, tokenA, tokenB, blockNumber): Promise<VerifiedPool[]> => {
+        if (
+          (addressesEqual(tokenA, ethereum.usdc) && addressesEqual(tokenB, canonicalProtocols.weth9)) ||
+          (addressesEqual(tokenB, ethereum.usdc) && addressesEqual(tokenA, canonicalProtocols.weth9))
+        ) {
+          return [
+            {
+              dex: "uniswap-v3",
+              poolAddress: "0xE0554a476A092703abdB3Ef35c80e0D76d32939F",
+              factory: canonicalProtocols.uniswapV3.factory,
+              routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+              token0: ethereum.usdc,
+              token1: canonicalProtocols.weth9,
+              feeTierPpm: 100,
+              feeBps: 1,
+              rawLiquidityMetricKind: "v3-active-liquidity",
+              liquidityMetric0: 100n,
+              liquidityMetric1: 1n,
+              effectiveReserve0: 50_000_000_000n, // smaller approximate reserve
+              effectiveReserve1: 16n * 10n ** 18n,
+              blockNumber
+            },
+            {
+              dex: "uniswap-v3",
+              poolAddress: V3_USDC_WETH,
+              factory: canonicalProtocols.uniswapV3.factory,
+              routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+              token0: ethereum.usdc,
+              token1: canonicalProtocols.weth9,
+              feeTierPpm: 500,
+              feeBps: 5,
+              rawLiquidityMetricKind: "v3-active-liquidity",
+              liquidityMetric0: 1_000_000n,
+              liquidityMetric1: 1n,
+              effectiveReserve0: 5_000_000_000_000n, // larger approximate reserve
+              effectiveReserve1: 1_666n * 10n ** 18n,
+              blockNumber
+            }
+          ];
+        }
+        return [];
+      },
+      quoteExactInput: async (_c, pool, req) => {
+        // Give feeTier 100 a better quote (34 WETH) than feeTier 500 (33 WETH)
+        const rateWethPer100k = pool.feeTierPpm === 100 ? 34n * 10n ** 18n : 33n * 10n ** 18n;
+        const out = addressesEqual(req.tokenIn, ethereum.usdc)
+          ? (req.amountIn * rateWethPer100k) / 100_000_000_000n
+          : (req.amountIn * 99_000_000_000n) / (33n * 10n ** 18n);
+        return {
+          chainId: 1,
+          blockNumber: req.blockNumber,
+          blockTimestampSec: req.blockTimestampSec,
+          quotedAtMs: req.nowMs ?? 1_730_000_000_000,
+          routeId: req.routeId,
+          legIndex: req.legIndex,
+          dex: "uniswap-v3",
+          poolAddress: pool.poolAddress,
+          routerAddress: pool.routerAddress,
+          tokenIn: req.tokenIn,
+          tokenOut: req.tokenOut,
+          amountIn: req.amountIn,
+          amountOut: out,
+          minAmountOut: (out * (10_000n - req.slippageBps)) / 10_000n,
+          slippageBps: req.slippageBps,
+          poolFeeIncludedInOutput: true,
+          feeTierPpm: pool.feeTierPpm!,
+          feeBps: pool.feeBps,
+          gasEstimate: 140_000n
+        };
+      }
+    };
+
+    const v2Provider: DexQuoteProvider = {
+      dexId: "uniswap-v2",
+      verifyDeployment: async () => ({
+        chainId: 1,
+        blockNumber: 21_000_000n,
+        dex: "uniswap-v2",
+        factory: canonicalProtocols.uniswapV2.factory,
+        router: canonicalProtocols.uniswapV2.router02,
+        verifiedAtMs: 1_730_000_000_000
+      }),
+      discoverPools: async (_c, tokenA, tokenB, blockNumber): Promise<VerifiedPool[]> => {
+        if (
+          (addressesEqual(tokenA, ethereum.usdc) && addressesEqual(tokenB, canonicalProtocols.weth9)) ||
+          (addressesEqual(tokenB, ethereum.usdc) && addressesEqual(tokenA, canonicalProtocols.weth9))
+        ) {
+          return [{
+            dex: "uniswap-v2",
+            poolAddress: V2_PAIR_ADDR,
+            factory: canonicalProtocols.uniswapV2.factory,
+            routerAddress: canonicalProtocols.uniswapV2.router02,
+            token0: ethereum.usdc,
+            token1: canonicalProtocols.weth9,
+            feeBps: 30,
+            rawLiquidityMetricKind: "v2-reserves",
+            liquidityMetric0: 500_000_000_000n,
+            liquidityMetric1: 166n * 10n ** 18n,
+            effectiveReserve0: 500_000_000_000n,
+            effectiveReserve1: 166n * 10n ** 18n,
+            blockNumber
+          }];
+        }
+        return [];
+      },
+      quoteExactInput: async (_c, pool, req) => {
+        const out = addressesEqual(req.tokenIn, canonicalProtocols.weth9)
+          ? (req.amountIn * 101_000_000_000n) / (33n * 10n ** 18n)
+          : (req.amountIn * 30n * 10n ** 18n) / 100_000_000_000n;
+        return {
+          chainId: 1,
+          blockNumber: req.blockNumber,
+          blockTimestampSec: req.blockTimestampSec,
+          quotedAtMs: req.nowMs ?? 1_730_000_000_000,
+          routeId: req.routeId,
+          legIndex: req.legIndex,
+          dex: "uniswap-v2",
+          poolAddress: pool.poolAddress,
+          routerAddress: pool.routerAddress,
+          tokenIn: req.tokenIn,
+          tokenOut: req.tokenOut,
+          amountIn: req.amountIn,
+          amountOut: out,
+          minAmountOut: (out * (10_000n - req.slippageBps)) / 10_000n,
+          slippageBps: req.slippageBps,
+          poolFeeIncludedInOutput: true,
+          feeBps: 30,
+          gasEstimate: 110_000n
+        };
+      }
+    };
+
+    const report = await scanPinnedBlock(mockClientForScanner(), {
+      borrowAsset: ethereum.usdc,
+      borrowAmount: 100_000_000_000n,
+      tokens,
+      providers: [multiTierV3, v2Provider],
+      minProfit: 1_000_000n,
+      nowMs: 1_730_000_000_000
+    });
+
+    // Ranked by actual executable net profit descending: V3:100->V2 beats V3:500->V2 despite lower reserve approximation.
+    expect(report.evaluatedRoutes[0]!.route.id).toContain("uniswap-v3:100");
+    expect(report.evaluatedRoutes[0]!.accepted).toBe(true);
+    expect(report.evaluatedRoutes[0]!.profitability!.netProfit).toBeGreaterThan(
+      report.evaluatedRoutes[1]!.profitability!.netProfit
+    );
   });
 
   it("rejects routes when the live chain head advances past maxBlockLag after pinning", async () => {

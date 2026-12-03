@@ -29,8 +29,11 @@ const samplePools: VerifiedPool[] = [
     token1: canonicalProtocols.weth9,
     feeTierPpm: 500,
     feeBps: 5,
+    rawLiquidityMetricKind: "v3-active-liquidity",
     liquidityMetric0: 1_000_000n,
-    liquidityMetric1: 0n,
+    liquidityMetric1: 1n,
+    effectiveReserve0: 5_000_000_000_000n,
+    effectiveReserve1: 1_666n * 10n ** 18n,
     blockNumber: 21_000_000n
   },
   {
@@ -41,8 +44,11 @@ const samplePools: VerifiedPool[] = [
     token0: ethereum.usdc,
     token1: canonicalProtocols.weth9,
     feeBps: 30,
-    liquidityMetric0: 900_000n,
-    liquidityMetric1: 300n,
+    rawLiquidityMetricKind: "v2-reserves",
+    liquidityMetric0: 900_000_000_000n,
+    liquidityMetric1: 300n * 10n ** 18n,
+    effectiveReserve0: 900_000_000_000n,
+    effectiveReserve1: 300n * 10n ** 18n,
     blockNumber: 21_000_000n
   },
   {
@@ -54,8 +60,11 @@ const samplePools: VerifiedPool[] = [
     token1: canonicalProtocols.weth9,
     feeTierPpm: 3000,
     feeBps: 30,
+    rawLiquidityMetricKind: "v3-active-liquidity",
     liquidityMetric0: 800_000n,
-    liquidityMetric1: 0n,
+    liquidityMetric1: 1n,
+    effectiveReserve0: 800_000n * 10n ** 18n,
+    effectiveReserve1: 266n * 10n ** 18n,
     blockNumber: 21_000_000n
   },
   {
@@ -67,8 +76,11 @@ const samplePools: VerifiedPool[] = [
     token1: ethereum.usdc,
     feeTierPpm: 100,
     feeBps: 1,
+    rawLiquidityMetricKind: "v3-active-liquidity",
     liquidityMetric0: 700_000n,
-    liquidityMetric1: 0n,
+    liquidityMetric1: 1n,
+    effectiveReserve0: 700_000n * 10n ** 18n,
+    effectiveReserve1: 700_000_000_000n,
     blockNumber: 21_000_000n
   }
 ];
@@ -87,7 +99,7 @@ describe("validateRoute & bounded discovery", () => {
       tokens,
       verifiedPools: samplePools,
       bounds: {
-        maxPoolsPerPair: 2,
+        maxPoolsPerPair: 4,
         maxCrossDexRoutes: 2,
         maxTriangularRoutes: 2,
         requireDistinctDexForCrossDex: true
@@ -103,9 +115,25 @@ describe("validateRoute & bounded discovery", () => {
     }
   });
 
-  it("keeps pools per DEX so high V3 liquidity metrics never crowd out V2 pairs", () => {
-    const poolsWithMultipleV3: VerifiedPool[] = [
+  it("considers all four Uniswap V3 fee tiers without prematurely dropping lower-liquidity tiers", () => {
+    const allFourV3Pools: VerifiedPool[] = [
       ...samplePools,
+      {
+        dex: "uniswap-v3",
+        poolAddress: "0xE0554a476A092703abdB3Ef35c80e0D76d32939F",
+        factory: canonicalProtocols.uniswapV3.factory,
+        routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+        token0: ethereum.usdc,
+        token1: canonicalProtocols.weth9,
+        feeTierPpm: 100,
+        feeBps: 1,
+        rawLiquidityMetricKind: "v3-active-liquidity",
+        liquidityMetric0: 100n,
+        liquidityMetric1: 1n,
+        effectiveReserve0: 50_000_000_000n,
+        effectiveReserve1: 16n * 10n ** 18n,
+        blockNumber: 21_000_000n
+      },
       {
         dex: "uniswap-v3",
         poolAddress: "0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8",
@@ -115,22 +143,42 @@ describe("validateRoute & bounded discovery", () => {
         token1: canonicalProtocols.weth9,
         feeTierPpm: 3000,
         feeBps: 30,
-        liquidityMetric0: 1_500_000n,
-        liquidityMetric1: 0n,
+        rawLiquidityMetricKind: "v3-active-liquidity",
+        liquidityMetric0: 900_000n,
+        liquidityMetric1: 1n,
+        effectiveReserve0: 4_000_000_000_000n,
+        effectiveReserve1: 1_333n * 10n ** 18n,
+        blockNumber: 21_000_000n
+      },
+      {
+        dex: "uniswap-v3",
+        poolAddress: "0x7BeA39867e4169DBe237d55C8242a8f2fcDcc387",
+        factory: canonicalProtocols.uniswapV3.factory,
+        routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+        token0: ethereum.usdc,
+        token1: canonicalProtocols.weth9,
+        feeTierPpm: 10000,
+        feeBps: 100,
+        rawLiquidityMetricKind: "v3-active-liquidity",
+        liquidityMetric0: 50n,
+        liquidityMetric1: 1n,
+        effectiveReserve0: 10_000_000_000n,
+        effectiveReserve1: 3n * 10n ** 18n,
         blockNumber: 21_000_000n
       }
     ];
+
     const routes = discoverCandidateRoutes({
       borrowAsset: ethereum.usdc,
       tokens,
-      verifiedPools: poolsWithMultipleV3,
-      bounds: {
-        maxPoolsPerPair: 2,
-        maxCrossDexRoutes: 8,
-        maxTriangularRoutes: 0,
-        requireDistinctDexForCrossDex: true
-      }
+      verifiedPools: allFourV3Pools
     });
-    expect(routes.some((r) => r.id.includes("WETH") && r.id.includes("uniswap-v2"))).toBe(true);
+
+    const wethCrossRoutes = routes.filter((r) => r.kind === "cross-dex" && r.id.includes("WETH"));
+    expect(wethCrossRoutes.some((r) => r.id.includes("uniswap-v3:100"))).toBe(true);
+    expect(wethCrossRoutes.some((r) => r.id.includes("uniswap-v3:500"))).toBe(true);
+    expect(wethCrossRoutes.some((r) => r.id.includes("uniswap-v3:3000"))).toBe(true);
+    expect(wethCrossRoutes.some((r) => r.id.includes("uniswap-v3:10000"))).toBe(true);
+    expect(wethCrossRoutes.some((r) => r.id.includes("uniswap-v2"))).toBe(true);
   });
 });

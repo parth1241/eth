@@ -54,6 +54,8 @@ function sampleScanReport(): ScanReport {
     ],
     acceptedCount: 0,
     rejectedCount: 1,
+    marketRejectedCount: 1,
+    technicalFailureCount: 0,
     simulationOnly: true,
     executionEnabled: false
   };
@@ -101,7 +103,11 @@ describe("TelemetryStore and Dashboard HTTP server", () => {
       const html = await htmlRes.text();
       expect(html).toContain("SIMULATION_ONLY");
       expect(html).toContain("Out / MinOut (USD)");
-      expect(html).toContain("Net Profit (USD)");
+      expect(html).toContain("Size Deterioration");
+      expect(html).toContain("Trade-Size Comparison (1% / 10% / 100%)");
+      expect(html).toContain("Individual Swap-Leg Diagnostics");
+      expect(html).toContain("MARKET REJECTED");
+      expect(html).toContain("TECH FAILURE");
       expect(html).toContain("formatUsd");
 
       const statusBefore = (await (await fetch(`${baseUrl}/api/status`)).json()) as Record<string, unknown>;

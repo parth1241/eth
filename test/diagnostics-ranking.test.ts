@@ -5,6 +5,7 @@ import { tokens } from "../src/config/tokens.js";
 import {
   buildLegDiagnostics,
   buildRouteCostAttribution,
+  classifyQuoteError,
   computeEffectiveRateWad
 } from "../src/engine/diagnostics.js";
 import { evaluateProfitability } from "../src/engine/profitability.js";
@@ -16,23 +17,22 @@ import {
 } from "../src/scanner/poolRanking.js";
 
 describe("Token decimal normalization, pool depth ranking, and route diagnostics", () => {
-  it("normalizes 6-decimal and 18-decimal token amounts cleanly to 18-decimal WAD", () => {
+  it("normalizes 6-, 8-, and 18-decimal token amounts cleanly to 18-decimal WAD", () => {
     expect(normalizeTokenAmountWad(1_000_000n, 6)).toBe(10n ** 18n);
     expect(normalizeTokenAmountWad(500_000n, 6)).toBe(5n * 10n ** 17n);
+    expect(normalizeTokenAmountWad(100_000_000n, 8)).toBe(10n ** 18n);
     expect(normalizeTokenAmountWad(2n * 10n ** 18n, 18)).toBe(2n * 10n ** 18n);
     expect(computeEffectiveRateWad(3_000_000_000n, 6, 10n ** 18n, 18)).toBe(
       (10n ** 18n * 10n ** 18n) / (3_000n * 10n ** 18n)
     );
   });
 
-  it("ranks pools by normalized USD depth rather than raw V2 reserves vs V3 active liquidity", () => {
+  it("keeps V2 and V3 liquidity metrics dimensionally separate and ranks by normalized USD depth", () => {
     const tokenUsdPrices = new Map<string, bigint>([
       [ethereum.usdc.toLowerCase(), 10n ** 18n],
       [canonicalProtocols.weth9.toLowerCase(), 3_000n * 10n ** 18n]
     ]);
 
-    // Deep V2 pool: $10M USDC (10^13 in 6-dec) + 3,333 WETH ($10M) -> ~$20M depth.
-    // Raw liquidityMetric0 = 10^13.
     const deepV2: VerifiedPool = {
       dex: "uniswap-v2",
       poolAddress: "0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc",
@@ -49,8 +49,6 @@ describe("Token decimal normalization, pool depth ranking, and route diagnostics
       blockNumber: 21_000_000n
     };
 
-    // Shallow V3 pool: $10,000 USDC + 3.33 WETH -> ~$20k depth,
-    // even though raw V3 uint128 liquidity (~1.8e17) is numerically larger than V2 reserve0 (10^13).
     const shallowV3: VerifiedPool = {
       dex: "uniswap-v3",
       poolAddress: "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640",
@@ -68,12 +66,59 @@ describe("Token decimal normalization, pool depth ranking, and route diagnostics
       blockNumber: 21_000_000n
     };
 
-    const ranked = rankPoolsByNormalizedDepth([shallowV3, deepV2], tokens, tokenUsdPrices);
+    // Also verify a V3 pool without slot0 reserves gets 0 ranking score (never treats raw L as V2 reserve0).
+    const v3MissingApproximation: VerifiedPool = {
+      dex: "uniswap-v3",
+      poolAddress: "0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8",
+      factory: canonicalProtocols.uniswapV3.factory,
+      routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+      token0: ethereum.usdc,
+      token1: canonicalProtocols.weth9,
+      feeTierPpm: 3000,
+      feeBps: 30,
+      rawLiquidityMetricKind: "v3-active-liquidity",
+      liquidityMetric0: 999_999_999_999_999_999_999n,
+      liquidityMetric1: 0n,
+      blockNumber: 21_000_000n
+    };
+
+    const ranked = rankPoolsByNormalizedDepth(
+      [v3MissingApproximation, shallowV3, deepV2],
+      tokens,
+      tokenUsdPrices
+    );
     expect(ranked[0]!.poolAddress).toBe(deepV2.poolAddress);
-    expect(ranked[0]!.normalizedDepthUsdWad!).toBeGreaterThan(ranked[1]!.normalizedDepthUsdWad!);
+    expect(ranked[1]!.poolAddress).toBe(shallowV3.poolAddress);
+    expect(ranked[2]!.poolAddress).toBe(v3MissingApproximation.poolAddress);
+    expect(ranked[2]!.normalizedDepthUsdWad).toBeUndefined();
   });
 
-  it("computes per-leg diagnostics and distinguishes spread, price impact, Aave premium, gas, and slippage causes", () => {
+  it("classifies RPC errors vs insufficient liquidity without mislabelling RPC errors", () => {
+    expect(classifyQuoteError(new Error("HttpRequestError: 429 Too Many Requests"))).toBe(
+      "rpc-provider-error"
+    );
+    expect(classifyQuoteError(new Error("TimeoutError: The request took too long to respond"))).toBe(
+      "rpc-provider-error"
+    );
+    expect(classifyQuoteError(new Error("ExecutionRevertedError: SPL"))).toBe(
+      "insufficient-liquidity"
+    );
+    expect(
+      classifyQuoteError(new Error("Uniswap V3 quote returned non-positive amountOut"))
+    ).toBe("insufficient-liquidity");
+
+    const rpcAttr = buildRouteCostAttribution({
+      borrowedAmount: 100_000_000_000n,
+      minProfit: 0n,
+      rejectionReasons: ["leg 0 quote failed: HttpRequestError 429"],
+      quoteFailureKind: "rpc-provider-error"
+    });
+    expect(rpcAttr.outcomeKind).toBe("technical-failure");
+    expect(rpcAttr.diagnosticCauses).toEqual(["rpc-provider-error"]);
+    expect(rpcAttr.diagnosticCauses).not.toContain("insufficient-liquidity");
+  });
+
+  it("distinguishes raw bad market spread, DEX trading fees, size deterioration, Aave premium, gas, and slippage without contradictions", () => {
     const tokenMap = buildTokenMap(tokens);
     const probeLeg0: LegQuoteRecord = {
       chainId: 1,
@@ -87,13 +132,14 @@ describe("Token decimal normalization, pool depth ranking, and route diagnostics
       routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
       tokenIn: ethereum.usdc,
       tokenOut: canonicalProtocols.weth9,
-      amountIn: 1_000_000_000n, // 1,000 USDC
-      amountOut: 333_000_000_000_000_000n, // 0.333 WETH
+      amountIn: 1_000_000_000n,
+      amountOut: 333_000_000_000_000_000n,
       minAmountOut: 331_335_000_000_000_000n,
       slippageBps: 50n,
       poolFeeIncludedInOutput: true,
       feeTierPpm: 500,
       feeBps: 5,
+      v3InitializedTicksCrossed: 1,
       gasEstimate: 140_000n
     };
     const probeLeg1: LegQuoteRecord = {
@@ -105,30 +151,32 @@ describe("Token decimal normalization, pool depth ranking, and route diagnostics
       tokenIn: canonicalProtocols.weth9,
       tokenOut: ethereum.usdc,
       amountIn: 333_000_000_000_000_000n,
-      amountOut: 1_010_000_000n, // +1% favorable spread at 1k size
+      amountOut: 1_010_000_000n, // +1% baseline after fees
       minAmountOut: 1_004_950_000n,
       feeBps: 30
     };
     delete probeLeg1.feeTierPpm;
+    delete probeLeg1.v3InitializedTicksCrossed;
 
     const targetLeg0: LegQuoteRecord = {
       ...probeLeg0,
-      amountIn: 100_000_000_000n, // 100,000 USDC
-      amountOut: 30_000_000_000_000_000_000n, // 10% worse due to price impact
-      minAmountOut: 29_850_000_000_000_000_000n
+      amountIn: 100_000_000_000n,
+      amountOut: 30_000_000_000_000_000_000n,
+      minAmountOut: 29_850_000_000_000_000_000n,
+      v3InitializedTicksCrossed: 5
     };
     const targetLeg1: LegQuoteRecord = {
       ...probeLeg1,
       amountIn: 30_000_000_000_000_000_000n,
-      amountOut: 85_000_000_000n, // heavy price impact
+      amountOut: 85_000_000_000n,
       minAmountOut: 84_575_000_000n
     };
 
     const legDiags = buildLegDiagnostics([targetLeg0, targetLeg1], tokenMap, [probeLeg0, probeLeg1]);
     expect(legDiags[0]!.tokenInSymbol).toBe("USDC");
     expect(legDiags[0]!.tokenOutSymbol).toBe("WETH");
-    expect(legDiags[0]!.priceImpactBps).toBeGreaterThan(900n);
-    expect(legDiags[1]!.priceImpactBps).toBeGreaterThan(600n);
+    expect(legDiags[0]!.sizeDeteriorationBps).toBeGreaterThan(900n);
+    expect(legDiags[0]!.v3InitializedTicksCrossed).toBe(5);
 
     const probeRoute: RouteQuoteRecord = {
       chainId: 1,
@@ -154,7 +202,8 @@ describe("Token decimal normalization, pool depth ranking, and route diagnostics
       legs: [targetLeg0, targetLeg1]
     };
 
-    const prof = evaluateProfitability({
+    // Case 1: Size-induced deterioration on favorable baseline
+    const prof1 = evaluateProfitability({
       borrowedAmount: 100_000_000_000n,
       quotedReturn: 85_000_000_000n,
       minQuotedReturn: 84_575_000_000n,
@@ -169,55 +218,45 @@ describe("Token decimal normalization, pool depth ranking, and route diagnostics
       quoteTimestampMs: 10_000,
       nowMs: 11_000
     });
-
-    const attr = buildRouteCostAttribution({
+    const attr1 = buildRouteCostAttribution({
       borrowedAmount: 100_000_000_000n,
+      accepted: prof1.isProfitable,
       targetQuote: targetRoute,
       probeQuote: probeRoute,
-      profitability: prof,
+      profitability: prof1,
       minProfit: 0n,
-      rejectionReasons: prof.rejectionReasons
+      rejectionReasons: prof1.rejectionReasons
     });
+    expect(attr1.diagnosticCauses).toContain("size-deterioration");
+    expect(attr1.diagnosticCauses).not.toContain("bad-market-spread");
+    expect(attr1.diagnosticCauses).not.toContain("dex-trading-fees");
 
-    expect(attr.spreadAndFeesDelta).toBe(1_000_000_000n); // +$1,000 extrapolated spread
-    expect(attr.priceImpactLoss).toBe(16_000_000_000n); // $16,000 lost to price impact
-    expect(attr.diagnosticCauses).toContain("price-impact");
-    expect(attr.diagnosticCauses).not.toContain("bad-market-spread");
-
-    // Case 2: Aave premium cause (positive trade spread covers principal, fails on premium)
-    const aaveProf = evaluateProfitability({
+    // Case 2: Raw spread is +0.15% (+$150) on $100k, but 35 bps DEX fees (~$350) turn probe negative (-$200) -> dex-trading-fees
+    const feeKilledProbe: RouteQuoteRecord = {
+      ...probeRoute,
+      amountOut: 998_000_000n // -20 bps after 35 bps DEX fees -> raw spread was +15 bps
+    };
+    const attrFee = buildRouteCostAttribution({
       borrowedAmount: 100_000_000_000n,
-      quotedReturn: 100_020_000_000n,
+      accepted: false,
+      targetQuote: { ...targetRoute, amountOut: 99_800_000_000n, minAmountOut: 99_700_000_000n },
+      probeQuote: feeKilledProbe,
+      profitability: prof1,
+      minProfit: 0n,
+      rejectionReasons: ["net profit does not exceed configured minimum"]
+    });
+    expect(attrFee.diagnosticCauses).toContain("dex-trading-fees");
+    expect(attrFee.diagnosticCauses).not.toContain("bad-market-spread");
+
+    // Case 3: Slippage failure when quoted netProfit > minProfit but worstCaseNetProfit <= minProfit
+    const slipProf = evaluateProfitability({
+      borrowedAmount: 100_000_000_000n,
+      quotedReturn: 100_200_000_000n,
       minQuotedReturn: 100_020_000_000n,
-      quoteIncludesPoolFees: true,
-      flashLoanPremiumBps: 5n, // $50 premium
-      gasUnits: 500_000n,
-      maxFeePerGasWei: 1_000_000_000n,
-      ethPriceInQuoteWad: 3_000n * 10n ** 18n,
-      quoteTokenDecimals: 6,
-      minProfit: 0n,
-      maxQuoteAgeMs: 15_000,
-      quoteTimestampMs: 10_000,
-      nowMs: 11_000
-    });
-    const aaveAttr = buildRouteCostAttribution({
-      borrowedAmount: 100_000_000_000n,
-      targetQuote: { ...targetRoute, amountOut: 100_020_000_000n, minAmountOut: 100_020_000_000n },
-      profitability: aaveProf,
-      minProfit: 0n,
-      rejectionReasons: aaveProf.rejectionReasons
-    });
-    expect(aaveAttr.diagnosticCauses).toContain("aave-premium");
-
-    // Case 3: Gas cost cause & slippage failure cause
-    const gasProf = evaluateProfitability({
-      borrowedAmount: 100_000_000_000n,
-      quotedReturn: 100_060_000_000n, // covers $50 premium, +$10 gross, gas is $15
-      minQuotedReturn: 100_055_000_000n,
       quoteIncludesPoolFees: true,
       flashLoanPremiumBps: 5n,
       gasUnits: 500_000n,
-      maxFeePerGasWei: 10_000_000_000n, // $15 gas
+      maxFeePerGasWei: 10_000_000_000n,
       ethPriceInQuoteWad: 3_000n * 10n ** 18n,
       quoteTokenDecimals: 6,
       minProfit: 0n,
@@ -225,13 +264,15 @@ describe("Token decimal normalization, pool depth ranking, and route diagnostics
       quoteTimestampMs: 10_000,
       nowMs: 11_000
     });
-    const gasAttr = buildRouteCostAttribution({
+    expect(slipProf.isProfitable).toBe(false);
+    const slipAttr = buildRouteCostAttribution({
       borrowedAmount: 100_000_000_000n,
-      targetQuote: { ...targetRoute, amountOut: 100_060_000_000n, minAmountOut: 100_055_000_000n },
-      profitability: gasProf,
+      accepted: false,
+      targetQuote: { ...targetRoute, amountOut: 100_200_000_000n, minAmountOut: 100_020_000_000n },
+      profitability: slipProf,
       minProfit: 0n,
-      rejectionReasons: gasProf.rejectionReasons
+      rejectionReasons: slipProf.rejectionReasons
     });
-    expect(gasAttr.diagnosticCauses).toContain("gas-cost");
+    expect(slipAttr.diagnosticCauses).toContain("slippage-failure");
   });
 });

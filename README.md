@@ -81,8 +81,9 @@ By contrast, on live Ethereum Mainnet (`npm run scan:live`), public DEX pools ar
 ### Implemented
 - [x] Initial project scaffold and fail-closed simulation safety guard (`src/config/safety.ts`)
 - [x] Read-only Aave V3 reserve reader (`src/providers/aave.ts`) verifying chain ID, pinned block, `PoolAddressesProvider.getPool()`, bytecode, `aToken.UNDERLYING_ASSET_ADDRESS()`, live liquidity, and live premium
-- [x] DEX provider interface & verified quote adapters (`src/providers/uniswap-v3.ts`, `src/providers/uniswap-v2.ts`) with bytecode/registry verification and fee-inclusive `LegQuoteRecord` / `RouteQuoteRecord`
-- [x] Bounded cross-DEX & 3-leg triangular route discovery (`src/scanner/discovery.ts`, `src/scanner/scanner.ts`)
+- [x] Strict Chainlink oracle adapter (`src/providers/chainlink.ts`) validating canonical feed address, bytecode, `description`, `decimals`, round completeness, and `updatedAt <= blockTimestampSec` without DEX fallback
+- [x] DEX provider interface & verified quote adapters (`src/providers/uniswap-v3.ts`, `src/providers/uniswap-v2.ts`) with bytecode/registry verification, dimensionally separate V2/V3 depth metadata (V3 `slot0` + `tickSpacing` range approximations vs authoritative `QuoterV2` quotes), and fee-inclusive `LegQuoteRecord` / `RouteQuoteRecord`
+- [x] Bounded cross-DEX & 3-leg triangular route discovery (`src/scanner/discovery.ts`, `src/scanner/scanner.ts`) evaluating all 4 Uniswap V3 fee tiers, `1% / 10% / 100%` multi-size screening, executable-quote ranking, and causal diagnostics (`src/engine/diagnostics.ts`)
 - [x] Unit-safe `bigint` profitability model (`src/engine/profitability.ts`) with explicit `quoteIncludesPoolFees` double-counting guard and block/time freshness checks
 - [x] Typed, non-arbitrary simulation receiver (`contracts/FlashArbSimulationReceiver.sol`) + compiler & calldata encoder (`src/execution/compiler.ts`, `src/execution/routeEncoder.ts`)
 - [x] Pinned Anvil fork integration test suite (`test/fork/anvil-simulation.test.ts` — executes when `FORK_RPC_URL` and `anvil` are present; skipped in offline unit CI)

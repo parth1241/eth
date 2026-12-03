@@ -38,6 +38,8 @@ export interface SerializedScanReport {
   }>;
   acceptedCount: number;
   rejectedCount: number;
+  marketRejectedCount?: number;
+  technicalFailureCount?: number;
   simulationOnly: true;
   executionEnabled: false;
 }

@@ -100,7 +100,31 @@ function renderDashboardHtml(): string {
     }
     .badge.ok { border-color: rgba(34,197,94,0.4); color: var(--ok); }
     .badge.info { border-color: rgba(56,189,248,0.4); color: var(--accent); }
+    .badge.warn { border-color: rgba(245,158,11,0.4); color: var(--warn); }
     .badge.bad { border-color: rgba(239,68,68,0.4); color: var(--bad); }
+    details.route-details { margin-top: 6px; }
+    details.route-details summary {
+      cursor: pointer;
+      color: var(--accent);
+      font-size: 11px;
+      user-select: none;
+    }
+    .detail-box {
+      margin-top: 8px;
+      padding: 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #0e1420;
+    }
+    .detail-box h3 {
+      margin: 10px 0 6px 0;
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .detail-box h3:first-child { margin-top: 0; }
+    .note { color: var(--muted); font-size: 11px; margin-bottom: 10px; }
     button {
       background: var(--accent);
       color: #071019;
@@ -183,6 +207,11 @@ function renderDashboardHtml(): string {
 
   <div class="card">
     <h2>Evaluated Candidate Routes</h2>
+    <div class="note">
+      Methodology: Size deterioration (bps) compares the 1% probe executable rate against the 100% full-size executable rate
+      (measuring marginal size impact beyond fees/slippage already present at 1% probe size).
+      Accepted routes remain profitable after Aave premium, gas, and worst-case slippage.
+    </div>
     <div id="routes-panel" class="empty">No routes evaluated yet.</div>
   </div>
 
@@ -219,6 +248,24 @@ function renderDashboardHtml(): string {
       }
     }
 
+    function formatDecimal(rawUnits, decimals, maxFrac) {
+      try {
+        const neg = String(rawUnits).startsWith('-');
+        const abs = BigInt(rawUnits) * (neg ? -1n : 1n);
+        const scale = 10n ** BigInt(decimals);
+        const whole = abs / scale;
+        const fracFull = (abs % scale).toString().padStart(decimals, '0');
+        const trimmed = fracFull.slice(0, maxFrac ?? 6).replace(/0+$/, '') || '0';
+        return (neg ? '-' : '') + whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + trimmed;
+      } catch {
+        return String(rawUnits);
+      }
+    }
+    function formatBpsPct(bps) {
+      if (bps === undefined || bps === null) return '-';
+      return (Number(bps) / 100).toFixed(2) + '% (' + String(bps) + ' bps)';
+    }
+
     async function refresh() {
       const [statusRes, telemetryRes] = await Promise.all([
         fetch('/api/status'),
@@ -245,6 +292,8 @@ function renderDashboardHtml(): string {
         kvRow('Active / Frozen / Paused', a.reserveActive + ' / ' + a.reserveFrozen + ' / ' + a.reservePaused) +
         kvRow('Flash-Loan Ready', a.isFlashLoanReady);
 
+      const mktRej = latest.marketRejectedCount !== undefined ? latest.marketRejectedCount : latest.rejectedCount;
+      const techFail = latest.technicalFailureCount !== undefined ? latest.technicalFailureCount : 0;
       el('summary-panel').innerHTML =
         kvRow('Borrow Amount', formatUsd(latest.borrowAmount, 6)) +
         kvRow('ETH Price (' + (latest.ethPriceSource || 'oracle') + ')', formatUsd(latest.ethPriceInQuoteWad, 18)) +
@@ -252,7 +301,7 @@ function renderDashboardHtml(): string {
         kvRow('Gas Price (wei)', latest.maxFeePerGasWei) +
         kvRow('Verified Deployments', latest.verifiedDeployments.length) +
         kvRow('Verified Pools', latest.verifiedPools.length) +
-        kvRow('Accepted / Rejected', latest.acceptedCount + ' / ' + latest.rejectedCount);
+        kvRow('Accepted / Market Rejected / Tech Failures', latest.acceptedCount + ' / ' + mktRej + ' / ' + techFail);
 
       const rejEntries = Object.entries(telemetry.rejectionBreakdown || {});
       el('rejections-panel').innerHTML = rejEntries.length === 0
@@ -261,30 +310,119 @@ function renderDashboardHtml(): string {
 
       el('pools-panel').innerHTML = latest.verifiedPools.length === 0
         ? '<div class="empty">No verified pools found.</div>'
-        : '<table><thead><tr><th>DEX</th><th>Pool</th><th>Fee (bps)</th><th>Normalized Depth (USD)</th><th>Raw Metric Kind</th></tr></thead><tbody>' +
-          latest.verifiedPools.map((p) =>
-            '<tr><td>' + escapeHtml(p.dex) + '</td><td>' + escapeHtml(p.poolAddress) + '</td><td>' +
-            escapeHtml(p.feeBps) + '</td><td>' +
-            (p.normalizedDepthUsdWad ? escapeHtml(formatUsd(p.normalizedDepthUsdWad, 18)) : escapeHtml(String(p.liquidityMetric0))) +
-            '</td><td>' + escapeHtml(p.rawLiquidityMetricKind || p.dex) + '</td></tr>'
-          ).join('') + '</tbody></table>';
+        : '<table><thead><tr><th>DEX</th><th>Pool</th><th>Fee</th><th>Approx. Depth (USD)</th><th>Raw / Range Info</th></tr></thead><tbody>' +
+          latest.verifiedPools.map((p) => {
+            const feeTxt = p.feeTierPpm !== undefined ? p.feeTierPpm + ' ppm (' + p.feeBps + ' bps)' : p.feeBps + ' bps';
+            const depthTxt = p.normalizedDepthUsdWad
+              ? formatUsd(p.normalizedDepthUsdWad, 18)
+              : String(p.liquidityMetric0);
+            const approxTxt = (p.rawLiquidityMetricKind || p.dex) +
+              (p.v3TickSpacing !== undefined ? ' | tickSpacing=' + p.v3TickSpacing : '') +
+              (p.liquidityApproximationNote ? ' — ' + p.liquidityApproximationNote : '');
+            return '<tr><td>' + escapeHtml(p.dex) + '</td><td>' + escapeHtml(p.poolAddress) + '</td><td>' +
+              escapeHtml(feeTxt) + '</td><td>' + escapeHtml(depthTxt) + '</td><td>' + escapeHtml(approxTxt) + '</td></tr>';
+          }).join('') + '</tbody></table>';
+
+      function renderRouteDetails(r) {
+        const q = r.quote;
+        const p = r.profitability;
+        const d = r.diagnostics;
+        const sizes = Array.isArray(r.sizeEvaluations) ? r.sizeEvaluations : [];
+        const legs = Array.isArray(r.legDiagnostics) ? r.legDiagnostics : [];
+
+        let html = '<details class="route-details"><summary>Inspect Trade Sizes (' + sizes.length + '), Legs (' + legs.length + ') &amp; Cost Breakdown</summary><div class="detail-box">';
+
+        if (d) {
+          html += '<h3>Expected Profit, Probe vs Full-Size &amp; Cost Breakdown</h3>';
+          html += '<div class="note">' + escapeHtml(d.methodologyNote || '') + '</div>';
+          html += kvRow('Diagnostic Summary', d.diagnosticSummary || '-');
+          if (d.probeQuotedReturn !== undefined) {
+            html += kvRow('Probe Output (' + formatUsd(d.probeAmountIn || '0', 6) + ' in)', formatUsd(d.probeQuotedReturn, 6, true));
+            html += kvRow('Linearly Extrapolated Probe Return', formatUsd(d.probeExtrapolatedReturn || '0', 6, true));
+          }
+          if (q) {
+            html += kvRow('Full-Size Quoted Output', formatUsd(q.amountOut, 6, true));
+            html += kvRow('Minimum Output After Slippage', formatUsd(q.minAmountOut, 6, true));
+          }
+          if (d.rawSpreadEstimate !== undefined) {
+            html += kvRow('Estimated Raw Pre-Fee Spread', formatUsd(d.rawSpreadEstimate, 6, true));
+          }
+          html += kvRow('Estimated DEX Trading Fees', formatUsd(d.dexFeesEstimate || '0', 6, true));
+          if (d.sizeDeteriorationLoss !== undefined) {
+            html += kvRow('Size-Induced Deterioration Loss', formatUsd(d.sizeDeteriorationLoss, 6, true) + ' (' + formatBpsPct(d.sizeDeteriorationBps) + ')');
+          }
+          html += kvRow('Aave Flash-Loan Premium', formatUsd(d.aavePremium || '0', 6, true));
+          html += kvRow('Estimated Gas Cost (' + (r.gasEstimationSource || 'n/a') + ')', formatUsd(d.gasCostInQuote || '0', 6, true));
+          html += kvRow('Slippage Buffer Loss', formatUsd(d.slippageBufferLoss || '0', 6, true));
+          if (p) {
+            html += kvRow('Expected Net Profit', formatUsd(p.netProfit, 6, true));
+            if (p.worstCaseNetProfit !== undefined) {
+              html += kvRow('Worst-Case Net Profit (After Slippage)', formatUsd(p.worstCaseNetProfit, 6, true));
+            }
+          }
+        }
+
+        if (sizes.length > 0) {
+          html += '<h3>Trade-Size Comparison (1% / 10% / 100%)</h3>';
+          html += '<table><thead><tr><th>Size</th><th>Borrow Amount</th><th>Quoted Out</th><th>Min Out (Slippage)</th><th>Size Deterioration</th><th>Gas Source</th><th>Net Profit</th><th>Worst-Case Net</th><th>Outcome</th></tr></thead><tbody>';
+          html += sizes.map((s) => {
+            const outcome = s.isProfitable
+              ? '<span class="badge ok">PROFITABLE</span>'
+              : s.quoteFailedReason
+                ? '<span class="badge warn">' + escapeHtml(s.quoteFailureKind || 'tech-error') + '</span>'
+                : '<span class="badge bad">REJECTED</span>';
+            const reasonTxt = s.quoteFailedReason || (Array.isArray(s.rejectionReasons) ? s.rejectionReasons.join('; ') : '');
+            return '<tr><td>' + escapeHtml(s.sizeLabel) + '</td><td>' +
+              escapeHtml(formatUsd(s.tradeSizeAmount, 6)) + '</td><td>' +
+              (s.quotedReturn !== undefined ? escapeHtml(formatUsd(s.quotedReturn, 6, true)) : '-') + '</td><td>' +
+              (s.minQuotedReturn !== undefined ? escapeHtml(formatUsd(s.minQuotedReturn, 6, true)) : '-') + '</td><td>' +
+              escapeHtml(formatBpsPct(s.sizeDeteriorationBps)) + '</td><td>' +
+              escapeHtml(s.gasEstimationSource || '-') + '</td><td>' +
+              (s.netProfit !== undefined ? escapeHtml(formatUsd(s.netProfit, 6, true)) : '-') + '</td><td>' +
+              (s.worstCaseNetProfit !== undefined ? escapeHtml(formatUsd(s.worstCaseNetProfit, 6, true)) : '-') + '</td><td>' +
+              outcome + (reasonTxt ? '<div class="note" style="margin:4px 0 0 0">' + escapeHtml(reasonTxt) + '</div>' : '') + '</td></tr>';
+          }).join('');
+          html += '</tbody></table>';
+        }
+
+        if (legs.length > 0) {
+          html += '<h3>Individual Swap-Leg Diagnostics</h3>';
+          html += '<table><thead><tr><th>Leg</th><th>DEX / Fee Tier</th><th>Pool Address</th><th>Tokens</th><th>Normalized In -&gt; Out</th><th>Effective Rate (Out/In)</th><th>Size Deterioration</th><th>V3 Ticks Crossed</th></tr></thead><tbody>';
+          html += legs.map((l) =>
+            '<tr><td>#' + escapeHtml(l.legIndex) + '</td><td>' +
+            escapeHtml(l.dex + ' | ' + l.feeTierLabel) + '</td><td>' +
+            escapeHtml(l.poolAddress) + '</td><td>' +
+            escapeHtml(l.tokenInSymbol + ' -> ' + l.tokenOutSymbol) + '</td><td>' +
+            escapeHtml(formatDecimal(l.amountInNormalizedWad, 18, 4) + ' ' + l.tokenInSymbol + ' -> ' + formatDecimal(l.amountOutNormalizedWad, 18, 4) + ' ' + l.tokenOutSymbol) + '</td><td>' +
+            escapeHtml(formatDecimal(l.effectiveRateWad, 18, 6) + ' ' + l.tokenOutSymbol + '/' + l.tokenInSymbol) + '</td><td>' +
+            escapeHtml(formatBpsPct(l.sizeDeteriorationBps)) + '</td><td>' +
+            escapeHtml(l.v3InitializedTicksCrossed !== undefined ? String(l.v3InitializedTicksCrossed) : '-') + '</td></tr>'
+          ).join('');
+          html += '</tbody></table>';
+        }
+
+        html += '</div></details>';
+        return html;
+      }
 
       el('routes-panel').innerHTML = latest.evaluatedRoutes.length === 0
         ? '<div class="empty">No candidate routes generated.</div>'
-        : '<table><thead><tr><th>Route</th><th>Kind</th><th>Out / MinOut (USD)</th><th>Price Impact</th><th>Gas Cost</th><th>Pool Fee Incl.</th><th>Net Profit (USD)</th><th>Status &amp; Diagnostics</th></tr></thead><tbody>' +
+        : '<table><thead><tr><th>Route</th><th>Kind</th><th>Out / MinOut (USD)</th><th>Size Deterioration</th><th>Gas Cost (Source)</th><th>Pool Fee Incl.</th><th>Net / Worst-Case (USD)</th><th>Status &amp; Diagnostics</th></tr></thead><tbody>' +
           latest.evaluatedRoutes.map((r) => {
             const q = r.quote;
             const p = r.profitability;
             const d = r.diagnostics;
             const statusTag = r.accepted
               ? '<span class="badge ok">ACCEPTED</span>'
-              : '<span class="badge bad">REJECTED</span>';
+              : (d && d.outcomeKind === 'technical-failure')
+                ? '<span class="badge warn">TECH FAILURE</span>'
+                : '<span class="badge bad">MARKET REJECTED</span>';
             const reasons = (r.rejectionReasons || []).join('; ');
             const causes = d && Array.isArray(d.diagnosticCauses) && d.diagnosticCauses.length > 0
               ? 'Causes: ' + d.diagnosticCauses.join(', ')
               : '';
-            const impactPct = d && d.routePriceImpactBps !== undefined
-              ? (Number(d.routePriceImpactBps) / 100).toFixed(2) + '%'
+            const detPct = d && d.sizeDeteriorationBps !== undefined
+              ? formatBpsPct(d.sizeDeteriorationBps)
               : '-';
             const outCell = q
               ? '<span title="' + escapeHtml(formatUsd(q.amountOut, 6, true) + ' / ' + formatUsd(q.minAmountOut, 6, true)) + '">' +
@@ -292,14 +430,14 @@ function renderDashboardHtml(): string {
               : '-';
             const gasCell = p
               ? '<span title="' + escapeHtml(formatUsd(p.estimatedGasCostInQuote, 6, true)) + '">' +
-                escapeHtml(formatUsd(p.estimatedGasCostInQuote, 6)) + '</span>'
+                escapeHtml(formatUsd(p.estimatedGasCostInQuote, 6) + ' (' + (r.gasEstimationSource || '-') + ')') + '</span>'
               : '-';
             const netCell = p
-              ? '<span title="' + escapeHtml(formatUsd(p.netProfit, 6, true)) + '">' +
-                escapeHtml(formatUsd(p.netProfit, 6)) + '</span>'
+              ? '<span title="Expected: ' + escapeHtml(formatUsd(p.netProfit, 6, true)) + ' | Worst: ' + escapeHtml(formatUsd(p.worstCaseNetProfit ?? p.netProfit, 6, true)) + '">' +
+                escapeHtml(formatUsd(p.netProfit, 6) + ' / ' + formatUsd(p.worstCaseNetProfit ?? p.netProfit, 6)) + '</span>'
               : '-';
-            return '<tr><td>' + escapeHtml(r.route.id) + '</td><td>' + escapeHtml(r.route.kind) + '</td><td>' +
-              outCell + '</td><td>' + escapeHtml(impactPct) + '</td><td>' + gasCell + '</td><td>' +
+            return '<tr><td>' + escapeHtml(r.route.id) + renderRouteDetails(r) + '</td><td>' + escapeHtml(r.route.kind) + '</td><td>' +
+              outCell + '</td><td>' + escapeHtml(detPct) + '</td><td>' + gasCell + '</td><td>' +
               (q ? escapeHtml(String(q.poolFeeIncludedInOutput)) : '-') + '</td><td>' +
               netCell + '</td><td>' + statusTag +
               (causes ? '<div style="color:var(--accent);margin-top:4px">' + escapeHtml(causes) + '</div>' : '') +

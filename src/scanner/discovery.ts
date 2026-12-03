@@ -13,9 +13,9 @@ export interface RouteDiscoveryBounds {
 }
 
 export const DEFAULT_DISCOVERY_BOUNDS: RouteDiscoveryBounds = {
-  maxPoolsPerPair: 2,
-  maxCrossDexRoutes: 16,
-  maxTriangularRoutes: 16,
+  maxPoolsPerPair: 4,
+  maxCrossDexRoutes: 32,
+  maxTriangularRoutes: 24,
   requireDistinctDexForCrossDex: true
 };
 
@@ -148,19 +148,24 @@ export function discoverCandidateRoutes(params: RouteDiscoveryParams): Candidate
     }
   }
 
-  // 2. Bounded 3-leg triangular routes: borrow -> mid1 -> mid2 -> borrow
+  // 2. Bounded 3-leg triangular routes: borrow -> mid1 -> mid2 -> borrow.
+  //    Order index combinations by minimal combined rank sum so all fee tiers / DEXes get represented
+  //    within maxTriangularRoutes instead of exhausting the cap on a single leg-0 pool.
   let triCount = 0;
-  outerTri: for (const mid1 of intermediateTokens) {
+  const triCandidates: Array<{ rankSum: number; route: CandidateRoute }> = [];
+  for (const mid1 of intermediateTokens) {
     for (const mid2 of intermediateTokens) {
       if (addressesEqual(mid1.address, mid2.address)) continue;
       const pools0 = getPools(borrowToken.address, mid1.address);
       const pools1 = getPools(mid1.address, mid2.address);
       const pools2 = getPools(mid2.address, borrowToken.address);
 
-      for (const p0 of pools0) {
-        for (const p1 of pools1) {
-          for (const p2 of pools2) {
-            if (triCount >= bounds.maxTriangularRoutes) break outerTri;
+      for (let i0 = 0; i0 < pools0.length; i0++) {
+        for (let i1 = 0; i1 < pools1.length; i1++) {
+          for (let i2 = 0; i2 < pools2.length; i2++) {
+            const p0 = pools0[i0]!;
+            const p1 = pools1[i1]!;
+            const p2 = pools2[i2]!;
             const candidate: CandidateRoute = {
               id: `tri:${sym(borrowToken.address)}->${mid1.symbol}(${poolTag(p0)})->${mid2.symbol}(${poolTag(p1)})->${sym(borrowToken.address)}(${poolTag(p2)})`,
               kind: "triangular",
@@ -172,13 +177,18 @@ export function discoverCandidateRoutes(params: RouteDiscoveryParams): Candidate
               ]
             };
             if (validateRoute(candidate).length === 0) {
-              routes.push(candidate);
-              triCount++;
+              triCandidates.push({ rankSum: i0 + i1 + i2, route: candidate });
             }
           }
         }
       }
     }
+  }
+  triCandidates.sort((a, b) => a.rankSum - b.rankSum);
+  for (const item of triCandidates) {
+    if (triCount >= bounds.maxTriangularRoutes) break;
+    routes.push(item.route);
+    triCount++;
   }
 
   return routes;

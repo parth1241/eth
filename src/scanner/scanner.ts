@@ -5,8 +5,10 @@ import { tokens as defaultTokens, type TokenConfig } from "../config/tokens.js";
 import {
   buildLegDiagnostics,
   buildRouteCostAttribution,
-  computePriceImpactBps,
+  classifyQuoteError,
+  computeSizeDeteriorationBps,
   type LegDiagnostic,
+  type QuoteFailureKind,
   type RouteCostAttribution,
   type TradeSizeEvaluation
 } from "../engine/diagnostics.js";
@@ -68,6 +70,8 @@ export interface ScanReport {
   evaluatedRoutes: readonly EvaluatedRoute[];
   acceptedCount: number;
   rejectedCount: number;
+  marketRejectedCount: number;
+  technicalFailureCount: number;
   simulationOnly: true;
   executionEnabled: false;
 }
@@ -151,7 +155,7 @@ async function quoteRouteAtAmount(params: {
   slippageBps: bigint;
   expectedChainId: number;
   nowMs: number;
-}): Promise<{ quote?: RouteQuoteRecord; failureReason?: string }> {
+}): Promise<{ quote?: RouteQuoteRecord; failureReason?: string; failureKind?: QuoteFailureKind }> {
   const legQuotes: LegQuoteRecord[] = [];
   let currentAmountIn = params.amountIn;
 
@@ -160,7 +164,10 @@ async function quoteRouteAtAmount(params: {
     const pool = params.poolsByAddress.get(leg.poolOrRouteId.toLowerCase());
     const provider = params.providersByDex.get(leg.dex);
     if (!pool || !provider) {
-      return { failureReason: `leg ${legIndex} references unverified pool or provider` };
+      return {
+        failureReason: `leg ${legIndex} references unverified pool or provider`,
+        failureKind: "rpc-provider-error"
+      };
     }
 
     const cacheKey = `${pool.dex}:${pool.poolAddress.toLowerCase()}:${leg.tokenIn.toLowerCase()}:${leg.tokenOut.toLowerCase()}:${currentAmountIn.toString()}`;
@@ -192,7 +199,10 @@ async function quoteRouteAtAmount(params: {
     } catch (error: unknown) {
       params.legQuoteCache.delete(cacheKey);
       const message = error instanceof Error ? error.message : String(error);
-      return { failureReason: `leg ${legIndex} quote failed: ${message}` };
+      return {
+        failureReason: `leg ${legIndex} quote failed: ${message}`,
+        failureKind: classifyQuoteError(error)
+      };
     }
   }
 
@@ -224,8 +234,9 @@ async function quoteRouteAtAmount(params: {
 
 /**
  * Runs a read-only, block-pinned scan across Aave V3, Chainlink feeds, and verified DEX providers.
- * Ranks pools by normalized depth, screens multiple trade sizes, computes per-leg and full-route
- * price impact, and classifies rejection causes without manipulating quotes.
+ * Evaluates all discovered V3 fee tiers without premature truncation, screens multiple trade sizes,
+ * computes per-leg and full-route diagnostics, ranks routes by executable quote performance,
+ * and preserves fail-closed rejection checks.
  */
 export async function scanPinnedBlock(
   client: PublicClient,
@@ -259,12 +270,11 @@ export async function scanPinnedBlock(
     providers.map((p) => [p.dexId, p])
   );
 
-  // Verify protocol deployments against canonical registries and bytecode.
   const verifiedDeployments = await Promise.all(
     providers.map((provider) => provider.verifyDeployment(client, blockNumber, expectedChainId))
   );
 
-  // Resolve ETH->quote price and token USD prices via validated Chainlink feeds (never cross-DEX sorting).
+  // Resolve ETH->quote price and token USD prices via validated Chainlink feeds (fail closed, no DEX fallback).
   let ethPriceInQuoteWad: bigint;
   let ethPriceSource: ScanReport["ethPriceSource"];
   if (options.ethPriceInQuoteWad !== undefined) {
@@ -296,7 +306,6 @@ export async function scanPinnedBlock(
     );
   }
 
-  // Discover verified pools across enabled token pairs and rank by normalized USD/token depth.
   const poolDiscoveryPromises: Array<Promise<VerifiedPool[]>> = [];
   for (let i = 0; i < enabledTokens.length; i++) {
     for (let j = i + 1; j < enabledTokens.length; j++) {
@@ -349,12 +358,15 @@ export async function scanPinnedBlock(
     rejectionReasons: string[];
     probeQuote?: RouteQuoteRecord;
     targetQuote?: RouteQuoteRecord;
+    targetFailureKind?: QuoteFailureKind;
     gasEstimateResult?: Awaited<ReturnType<typeof estimateFullRouteSimulationGas>>;
     sizeQuotes: Array<{
       spec: ScreeningSizeSpec;
       quote?: RouteQuoteRecord;
       failureReason?: string;
+      failureKind?: QuoteFailureKind;
       gasUnits?: bigint;
+      gasEstimationSource?: GasEstimationSource;
     }>;
   }
 
@@ -388,7 +400,8 @@ export async function scanPinnedBlock(
             if (!quoted.quote) {
               return {
                 spec,
-                ...(quoted.failureReason ? { failureReason: quoted.failureReason } : {})
+                ...(quoted.failureReason ? { failureReason: quoted.failureReason } : {}),
+                ...(quoted.failureKind ? { failureKind: quoted.failureKind } : {})
               };
             }
 
@@ -408,7 +421,8 @@ export async function scanPinnedBlock(
                 ...quoted.quote,
                 totalGasEstimate: gasEstimateResult.gasUnits
               },
-              gasUnits: gasEstimateResult.gasUnits
+              gasUnits: gasEstimateResult.gasUnits,
+              gasEstimationSource: gasEstimateResult.source
             };
           })
         );
@@ -421,6 +435,7 @@ export async function scanPinnedBlock(
             route,
             rejectionReasons,
             ...(probeEntry ? { probeQuote: probeEntry } : {}),
+            ...(targetEntry?.failureKind ? { targetFailureKind: targetEntry.failureKind } : {}),
             sizeQuotes
           };
         }
@@ -456,11 +471,14 @@ export async function scanPinnedBlock(
 
   const evaluatedRoutes: EvaluatedRoute[] = pendingEvaluations.map((entry) => {
     const sizeEvaluations: TradeSizeEvaluation[] = entry.sizeQuotes.map((sq) => {
-      if (!sq.quote || sq.gasUnits === undefined) {
+      if (!sq.quote || sq.gasUnits === undefined || !sq.gasEstimationSource) {
+        const sizeReasons = [...aaveFailureReasons, sq.failureReason ?? "quote failed"];
         return {
           sizeLabel: sq.spec.label,
           tradeSizeAmount: sq.spec.amount,
           isProfitable: false,
+          rejectionReasons: sizeReasons,
+          ...(sq.failureKind ? { quoteFailureKind: sq.failureKind } : {}),
           ...(sq.failureReason ? { quoteFailedReason: sq.failureReason } : {})
         };
       }
@@ -488,27 +506,48 @@ export async function scanPinnedBlock(
           ? (entry.probeQuote.amountOut * WAD) / entry.probeQuote.amountIn
           : undefined;
       const sizeRate = (sq.quote.amountOut * WAD) / sq.quote.amountIn;
-      const routeImpactBps =
-        probeRate !== undefined ? computePriceImpactBps(probeRate, sizeRate) : 0n;
+      const sizeDeteriorationBps =
+        probeRate !== undefined && sq.spec.amount > entry.probeQuote!.amountIn
+          ? computeSizeDeteriorationBps(probeRate, sizeRate)
+          : 0n;
+
+      const sizeLegDiagnostics = buildLegDiagnostics(
+        sq.quote.legs,
+        tokensByAddress,
+        sq.spec.amount > (entry.probeQuote?.amountIn ?? sq.spec.amount)
+          ? entry.probeQuote?.legs
+          : undefined
+      );
+
+      const sizeRejectionReasons = [...aaveFailureReasons, ...sizeProf.rejectionReasons];
 
       return {
         sizeLabel: sq.spec.label,
         tradeSizeAmount: sq.spec.amount,
         quotedReturn: sq.quote.amountOut,
         minQuotedReturn: sq.quote.minAmountOut,
-        routePriceImpactBps: routeImpactBps,
+        flashLoanPremium: sizeProf.flashLoanPremium,
+        estimatedGasCostInQuote: sizeProf.estimatedGasCostInQuote,
         netProfit: sizeProf.netProfit,
-        isProfitable: sizeProf.isProfitable && aaveFailureReasons.length === 0
+        ...(sizeProf.worstCaseNetProfit !== undefined
+          ? { worstCaseNetProfit: sizeProf.worstCaseNetProfit }
+          : {}),
+        sizeDeteriorationBps,
+        gasEstimationSource: sq.gasEstimationSource,
+        legDiagnostics: sizeLegDiagnostics,
+        isProfitable: sizeProf.isProfitable && aaveFailureReasons.length === 0,
+        rejectionReasons: sizeRejectionReasons
       };
     });
 
     if (!entry.targetQuote || !entry.gasEstimateResult) {
       const diagnostics = buildRouteCostAttribution({
         borrowedAmount: options.borrowAmount,
+        accepted: false,
         ...(entry.probeQuote ? { probeQuote: entry.probeQuote } : {}),
         minProfit,
         rejectionReasons: entry.rejectionReasons,
-        quoteFailed: true,
+        quoteFailureKind: entry.targetFailureKind ?? "rpc-provider-error",
         aaveLiquidityInsufficient: !aaveSnapshot.requestedAmountAvailable,
         aaveReserveNotReady:
           !aaveSnapshot.reserveActive ||
@@ -553,6 +592,7 @@ export async function scanPinnedBlock(
     );
     const diagnostics = buildRouteCostAttribution({
       borrowedAmount: options.borrowAmount,
+      accepted,
       targetQuote: entry.targetQuote,
       ...(entry.probeQuote ? { probeQuote: entry.probeQuote } : {}),
       profitability,
@@ -579,7 +619,26 @@ export async function scanPinnedBlock(
     };
   });
 
+  // Rank candidates using actual executable quotes (accepted first, then highest netProfit/quotedReturn, failures last).
+  evaluatedRoutes.sort((a, b) => {
+    if (a.accepted !== b.accepted) return a.accepted ? -1 : 1;
+    const aHasQuote = a.quote !== undefined;
+    const bHasQuote = b.quote !== undefined;
+    if (aHasQuote !== bHasQuote) return aHasQuote ? -1 : 1;
+    if (a.profitability && b.profitability && a.profitability.netProfit !== b.profitability.netProfit) {
+      return b.profitability.netProfit > a.profitability.netProfit ? 1 : -1;
+    }
+    if (a.quote && b.quote && a.quote.amountOut !== b.quote.amountOut) {
+      return b.quote.amountOut > a.quote.amountOut ? 1 : -1;
+    }
+    return a.route.id.localeCompare(b.route.id);
+  });
+
   const acceptedCount = evaluatedRoutes.filter((r) => r.accepted).length;
+  const technicalFailureCount = evaluatedRoutes.filter(
+    (r) => r.diagnostics?.outcomeKind === "technical-failure"
+  ).length;
+  const marketRejectedCount = evaluatedRoutes.length - acceptedCount - technicalFailureCount;
 
   return {
     chainId,
@@ -599,6 +658,8 @@ export async function scanPinnedBlock(
     evaluatedRoutes,
     acceptedCount,
     rejectedCount: evaluatedRoutes.length - acceptedCount,
+    marketRejectedCount,
+    technicalFailureCount,
     simulationOnly: safety.simulationOnly as true,
     executionEnabled: safety.executionEnabled as false
   };
