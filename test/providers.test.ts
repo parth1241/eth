@@ -45,7 +45,11 @@ function createMockDexClient(overrides: Partial<{
         if (functionName === "token0") return ethereum.usdc;
         if (functionName === "token1") return canonicalProtocols.weth9;
         if (functionName === "fee") return 500;
-        if (functionName === "liquidity") return overrides.v3Liquidity ?? 1_000_000n;
+        if (functionName === "liquidity") return overrides.v3Liquidity ?? 1_000_000_000_000_000_000n;
+        if (functionName === "slot0") {
+          // sqrtPriceX96 corresponding to ~3000 USDC/WETH (roughly 2^96 * 1e6 / sqrt(3000e18))
+          return [1_446_000_000_000_000_000_000_000n, 196_000, 0, 1, 1, 0, true];
+        }
       }
 
       if (address.toLowerCase() === canonicalProtocols.uniswapV2.router02.toLowerCase()) {

@@ -21,6 +21,7 @@ export interface SerializedScanReport {
   borrowAmount: string;
   maxFeePerGasWei: string;
   ethPriceInQuoteWad: string;
+  ethPriceSource?: string;
   aaveSnapshot: Record<string, JsonValue>;
   verifiedDeployments: Array<Record<string, JsonValue>>;
   verifiedPools: Array<Record<string, JsonValue>>;
@@ -28,6 +29,10 @@ export interface SerializedScanReport {
     route: Record<string, JsonValue>;
     quote?: Record<string, JsonValue>;
     profitability?: Record<string, JsonValue>;
+    gasEstimationSource?: string;
+    legDiagnostics?: Array<Record<string, JsonValue>>;
+    sizeEvaluations?: Array<Record<string, JsonValue>>;
+    diagnostics?: Record<string, JsonValue>;
     accepted: boolean;
     rejectionReasons: string[];
   }>;

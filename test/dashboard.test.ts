@@ -20,6 +20,7 @@ function sampleScanReport(): ScanReport {
     borrowAmount: 100_000_000_000n,
     maxFeePerGasWei: 10_000_000_000n,
     ethPriceInQuoteWad: 3_000n * 10n ** 18n,
+    ethPriceSource: "chainlink",
     aaveSnapshot: {
       chainId: 1,
       blockNumber: 21_000_000n,

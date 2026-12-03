@@ -23,6 +23,11 @@ export interface CanonicalProtocolAddresses {
     readonly router02: Address;
     readonly feeBps: number;
   };
+  readonly chainlink: {
+    readonly ethUsd: { readonly address: Address; readonly maxStalenessSec: bigint };
+    readonly usdcUsd: { readonly address: Address; readonly maxStalenessSec: bigint };
+    readonly daiUsd: { readonly address: Address; readonly maxStalenessSec: bigint };
+  };
 }
 
 /**
@@ -47,5 +52,19 @@ export const canonicalProtocols: CanonicalProtocolAddresses = {
     factory: "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f",
     router02: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D",
     feeBps: 30
+  },
+  chainlink: {
+    ethUsd: {
+      address: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+      maxStalenessSec: 3_600n
+    },
+    usdcUsd: {
+      address: "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6",
+      maxStalenessSec: 86_400n
+    },
+    daiUsd: {
+      address: "0xAed0c38402a5d19df6E4c03F4E2DceD6e29c1ee9",
+      maxStalenessSec: 3_600n
+    }
   }
 } as const;

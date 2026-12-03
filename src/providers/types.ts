@@ -24,10 +24,18 @@ export interface VerifiedPool {
   feeTierPpm?: number;
   /** Fee in basis points (e.g. 30 for Uniswap V2 0.30%). */
   feeBps: number;
-  /** Liquidity (V3) or reserve0 (V2) observed at discovery block. */
+  /** Identifies raw metric units so V2 reserves and V3 active liquidity are never compared directly. */
+  rawLiquidityMetricKind?: "v3-active-liquidity" | "v2-reserves";
+  /** Raw liquidity (V3 uint128) or reserve0 (V2). Never compare across different DEXes. */
   liquidityMetric0: bigint;
-  /** Reserve1 (V2) or 0n (V3). */
+  /** Reserve1 (V2) or sqrtPriceX96 (V3). */
   liquidityMetric1: bigint;
+  /** Effective token0 depth in token0 base units (reserve0 for V2; virtual active reserve0 for V3). */
+  effectiveReserve0?: bigint;
+  /** Effective token1 depth in token1 base units (reserve1 for V2; virtual active reserve1 for V3). */
+  effectiveReserve1?: bigint;
+  /** Chainlink-normalized bottleneck USD depth scaled by 1e18 (2 * min(side0Usd, side1Usd)). */
+  normalizedDepthUsdWad?: bigint;
   blockNumber: bigint;
 }
 

@@ -208,8 +208,11 @@ export async function discoverUniswapV2Pools(
       token0,
       token1,
       feeBps,
+      rawLiquidityMetricKind: "v2-reserves",
       liquidityMetric0: reserve0,
       liquidityMetric1: reserve1,
+      effectiveReserve0: reserve0,
+      effectiveReserve1: reserve1,
       blockNumber
     }
   ];

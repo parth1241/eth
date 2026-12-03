@@ -21,7 +21,31 @@ function mockClientForScanner(): PublicClient {
     }),
     getGasPrice: async () => 10_000_000_000n,
     getCode: async () => "0x60806040",
-    readContract: async ({ functionName }: { functionName: string }) => {
+    readContract: async ({
+      address,
+      functionName
+    }: {
+      address: Address;
+      functionName: string;
+    }) => {
+      const addr = address.toLowerCase();
+      if (addr === canonicalProtocols.chainlink.ethUsd.address.toLowerCase()) {
+        if (functionName === "decimals") return 8;
+        if (functionName === "description") return "ETH / USD";
+        if (functionName === "latestRoundData") {
+          return [100n, 3_000_00000000n, 1_729_999_900n, 1_729_999_950n, 100n];
+        }
+      }
+      if (
+        addr === canonicalProtocols.chainlink.usdcUsd.address.toLowerCase() ||
+        addr === canonicalProtocols.chainlink.daiUsd.address.toLowerCase()
+      ) {
+        if (functionName === "decimals") return 8;
+        if (functionName === "description") return "USD";
+        if (functionName === "latestRoundData") {
+          return [100n, 1_00000000n, 1_729_999_900n, 1_729_999_950n, 100n];
+        }
+      }
       if (functionName === "getPool") return canonicalProtocols.aaveV3.pool;
       if (functionName === "FLASHLOAN_PREMIUM_TOTAL") return 5n;
       if (functionName === "getReserveData") {
@@ -32,7 +56,7 @@ function mockClientForScanner(): PublicClient {
       }
       if (functionName === "UNDERLYING_ASSET_ADDRESS") return ethereum.usdc;
       if (functionName === "balanceOf") return 50_000_000_000_000n;
-      throw new Error(`Unexpected readContract: ${functionName}`);
+      throw new Error(`Unexpected readContract: ${address} ${functionName}`);
     }
   } as unknown as PublicClient;
 }
@@ -72,12 +96,9 @@ describe("scanPinnedBlock", () => {
         return [];
       },
       quoteExactInput: async (_c, pool, req) => {
-        const out =
-          req.routeId === "eth-price-oracle-quote"
-            ? 3_000_000_000n
-            : addressesEqual(req.tokenIn, ethereum.usdc)
-              ? 33n * 10n ** 18n
-              : 100_000_000_000n;
+        const out = addressesEqual(req.tokenIn, ethereum.usdc)
+          ? (req.amountIn * 33n * 10n ** 18n) / 100_000_000_000n
+          : (req.amountIn * 100_000_000_000n) / (33n * 10n ** 18n);
         return {
           chainId: 1,
           blockNumber: req.blockNumber,
@@ -125,8 +146,11 @@ describe("scanPinnedBlock", () => {
             token0: ethereum.usdc,
             token1: canonicalProtocols.weth9,
             feeBps: 30,
-            liquidityMetric0: 500_000n,
-            liquidityMetric1: 100n,
+            rawLiquidityMetricKind: "v2-reserves",
+            liquidityMetric0: 500_000_000_000n,
+            liquidityMetric1: 166n * 10n ** 18n,
+            effectiveReserve0: 500_000_000_000n,
+            effectiveReserve1: 166n * 10n ** 18n,
             blockNumber
           }];
         }
@@ -135,8 +159,8 @@ describe("scanPinnedBlock", () => {
       quoteExactInput: async (_c, pool, req) => {
         // Make V3->V2 profitable (101,000 USDC out for 100,000 USDC in) and V2->V3 unprofitable.
         const out = addressesEqual(req.tokenIn, canonicalProtocols.weth9)
-          ? 101_000_000_000n
-          : 30n * 10n ** 18n;
+          ? (req.amountIn * 101_000_000_000n) / (33n * 10n ** 18n)
+          : (req.amountIn * 30n * 10n ** 18n) / 100_000_000_000n;
         return {
           chainId: 1,
           blockNumber: req.blockNumber,
@@ -173,11 +197,165 @@ describe("scanPinnedBlock", () => {
     expect(report.executionEnabled).toBe(false);
     expect(report.headBlockNumber).toBe(21_000_000n);
     expect(report.blockLag).toBe(0n);
+    expect(report.ethPriceSource).toBe("chainlink");
     expect(report.ethPriceInQuoteWad).toBe(3_000n * 10n ** 18n);
     expect(report.evaluatedRoutes).toHaveLength(2);
     expect(report.acceptedCount).toBe(1);
     expect(report.rejectedCount).toBe(1);
     expect(report.evaluatedRoutes[0]!.gasEstimationSource).toBe("calibrated-route-model");
+    expect(report.evaluatedRoutes[0]!.sizeEvaluations).toHaveLength(3);
+    expect(report.evaluatedRoutes[0]!.legDiagnostics).toHaveLength(2);
+  });
+
+  it("evaluates route profitability across multiple trade sizes and flags size-induced price impact", async () => {
+    const v3Provider: DexQuoteProvider = {
+      dexId: "uniswap-v3",
+      verifyDeployment: async () => ({
+        chainId: 1,
+        blockNumber: 21_000_000n,
+        dex: "uniswap-v3",
+        factory: canonicalProtocols.uniswapV3.factory,
+        router: canonicalProtocols.uniswapV3.swapRouter02,
+        quoter: canonicalProtocols.uniswapV3.quoterV2,
+        verifiedAtMs: 1_730_000_000_000
+      }),
+      discoverPools: async (_c, tokenA, tokenB, blockNumber): Promise<VerifiedPool[]> => {
+        if (
+          (addressesEqual(tokenA, ethereum.usdc) && addressesEqual(tokenB, canonicalProtocols.weth9)) ||
+          (addressesEqual(tokenB, ethereum.usdc) && addressesEqual(tokenA, canonicalProtocols.weth9))
+        ) {
+          return [{
+            dex: "uniswap-v3",
+            poolAddress: V3_USDC_WETH,
+            factory: canonicalProtocols.uniswapV3.factory,
+            routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+            token0: ethereum.usdc,
+            token1: canonicalProtocols.weth9,
+            feeTierPpm: 500,
+            feeBps: 5,
+            rawLiquidityMetricKind: "v3-active-liquidity",
+            liquidityMetric0: 1_000_000_000_000_000_000n,
+            liquidityMetric1: 1_446_000_000_000_000_000_000_000n,
+            effectiveReserve0: 5_000_000_000_000n,
+            effectiveReserve1: 1_666n * 10n ** 18n,
+            blockNumber
+          }];
+        }
+        return [];
+      },
+      quoteExactInput: async (_c, pool, req) => {
+        // Linear 3,000 USDC/WETH on leg 0
+        const out = (req.amountIn * 10n ** 18n) / 3_000_000_000n;
+        return {
+          chainId: 1,
+          blockNumber: req.blockNumber,
+          blockTimestampSec: req.blockTimestampSec,
+          quotedAtMs: req.nowMs ?? 1_730_000_000_000,
+          routeId: req.routeId,
+          legIndex: req.legIndex,
+          dex: "uniswap-v3",
+          poolAddress: pool.poolAddress,
+          routerAddress: pool.routerAddress,
+          tokenIn: req.tokenIn,
+          tokenOut: req.tokenOut,
+          amountIn: req.amountIn,
+          amountOut: out,
+          minAmountOut: (out * (10_000n - req.slippageBps)) / 10_000n,
+          slippageBps: req.slippageBps,
+          poolFeeIncludedInOutput: true,
+          feeTierPpm: 500,
+          feeBps: 5,
+          gasEstimate: 140_000n
+        };
+      }
+    };
+
+    const shallowV2Provider: DexQuoteProvider = {
+      dexId: "uniswap-v2",
+      verifyDeployment: async () => ({
+        chainId: 1,
+        blockNumber: 21_000_000n,
+        dex: "uniswap-v2",
+        factory: canonicalProtocols.uniswapV2.factory,
+        router: canonicalProtocols.uniswapV2.router02,
+        verifiedAtMs: 1_730_000_000_000
+      }),
+      discoverPools: async (_c, tokenA, tokenB, blockNumber): Promise<VerifiedPool[]> => {
+        if (
+          (addressesEqual(tokenA, ethereum.usdc) && addressesEqual(tokenB, canonicalProtocols.weth9)) ||
+          (addressesEqual(tokenB, ethereum.usdc) && addressesEqual(tokenA, canonicalProtocols.weth9))
+        ) {
+          return [{
+            dex: "uniswap-v2",
+            poolAddress: V2_PAIR_ADDR,
+            factory: canonicalProtocols.uniswapV2.factory,
+            routerAddress: canonicalProtocols.uniswapV2.router02,
+            token0: ethereum.usdc,
+            token1: canonicalProtocols.weth9,
+            feeBps: 30,
+            rawLiquidityMetricKind: "v2-reserves",
+            liquidityMetric0: 100_000_000_000n,
+            liquidityMetric1: 30n * 10n ** 18n,
+            effectiveReserve0: 100_000_000_000n,
+            effectiveReserve1: 30n * 10n ** 18n,
+            blockNumber
+          }];
+        }
+        return [];
+      },
+      quoteExactInput: async (_c, pool, req) => {
+        // Constant-product curve on shallow V2 pool (30 WETH / 100,000 USDC = 3,333 USDC/WETH spot):
+        // Small 1% probe (~0.33 WETH) captures +10% spread; full 100% (33.3 WETH) suffers heavy AMM price impact!
+        let out: bigint;
+        if (addressesEqual(req.tokenIn, canonicalProtocols.weth9)) {
+          const reserveIn = 30n * 10n ** 18n;
+          const reserveOut = 100_000_000_000n;
+          out = (req.amountIn * reserveOut) / (reserveIn + req.amountIn);
+        } else {
+          out = (req.amountIn * 28n * 10n ** 18n) / 100_000_000_000n;
+        }
+        return {
+          chainId: 1,
+          blockNumber: req.blockNumber,
+          blockTimestampSec: req.blockTimestampSec,
+          quotedAtMs: req.nowMs ?? 1_730_000_000_000,
+          routeId: req.routeId,
+          legIndex: req.legIndex,
+          dex: "uniswap-v2",
+          poolAddress: pool.poolAddress,
+          routerAddress: pool.routerAddress,
+          tokenIn: req.tokenIn,
+          tokenOut: req.tokenOut,
+          amountIn: req.amountIn,
+          amountOut: out,
+          minAmountOut: (out * (10_000n - req.slippageBps)) / 10_000n,
+          slippageBps: req.slippageBps,
+          poolFeeIncludedInOutput: true,
+          feeBps: 30,
+          gasEstimate: 110_000n
+        };
+      }
+    };
+
+    const report = await scanPinnedBlock(mockClientForScanner(), {
+      borrowAsset: ethereum.usdc,
+      borrowAmount: 100_000_000_000n, // $100,000
+      tokens,
+      providers: [v3Provider, shallowV2Provider],
+      slippageBps: 20n,
+      minProfit: 0n,
+      nowMs: 1_730_000_000_000
+    });
+
+    const v3ToV2 = report.evaluatedRoutes.find((r) => r.route.id.startsWith("cross:USDC->WETH(uniswap-v3"))!;
+    expect(v3ToV2).toBeDefined();
+    expect(v3ToV2.accepted).toBe(false);
+    expect(v3ToV2.sizeEvaluations).toHaveLength(3);
+    // 1% size ($1,000) is profitable (~$96), while 100% size ($100,000) loses money to price impact.
+    expect(v3ToV2.sizeEvaluations![0]!.isProfitable).toBe(true);
+    expect(v3ToV2.sizeEvaluations![2]!.isProfitable).toBe(false);
+    expect(v3ToV2.diagnostics?.diagnosticCauses).toContain("price-impact");
+    expect(v3ToV2.diagnostics?.routePriceImpactBps).toBeGreaterThan(4_000n);
   });
 
   it("rejects routes when the live chain head advances past maxBlockLag after pinning", async () => {

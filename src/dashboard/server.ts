@@ -247,7 +247,8 @@ function renderDashboardHtml(): string {
 
       el('summary-panel').innerHTML =
         kvRow('Borrow Amount', formatUsd(latest.borrowAmount, 6)) +
-        kvRow('ETH Price', formatUsd(latest.ethPriceInQuoteWad, 18)) +
+        kvRow('ETH Price (' + (latest.ethPriceSource || 'oracle') + ')', formatUsd(latest.ethPriceInQuoteWad, 18)) +
+        kvRow('Head Block / Lag', '#' + (latest.headBlockNumber || latest.blockNumber) + ' (lag ' + (latest.blockLag ?? '0') + ')') +
         kvRow('Gas Price (wei)', latest.maxFeePerGasWei) +
         kvRow('Verified Deployments', latest.verifiedDeployments.length) +
         kvRow('Verified Pools', latest.verifiedPools.length) +
@@ -260,22 +261,31 @@ function renderDashboardHtml(): string {
 
       el('pools-panel').innerHTML = latest.verifiedPools.length === 0
         ? '<div class="empty">No verified pools found.</div>'
-        : '<table><thead><tr><th>DEX</th><th>Pool</th><th>Fee (bps)</th><th>Liquidity0</th></tr></thead><tbody>' +
+        : '<table><thead><tr><th>DEX</th><th>Pool</th><th>Fee (bps)</th><th>Normalized Depth (USD)</th><th>Raw Metric Kind</th></tr></thead><tbody>' +
           latest.verifiedPools.map((p) =>
             '<tr><td>' + escapeHtml(p.dex) + '</td><td>' + escapeHtml(p.poolAddress) + '</td><td>' +
-            escapeHtml(p.feeBps) + '</td><td>' + escapeHtml(p.liquidityMetric0) + '</td></tr>'
+            escapeHtml(p.feeBps) + '</td><td>' +
+            (p.normalizedDepthUsdWad ? escapeHtml(formatUsd(p.normalizedDepthUsdWad, 18)) : escapeHtml(String(p.liquidityMetric0))) +
+            '</td><td>' + escapeHtml(p.rawLiquidityMetricKind || p.dex) + '</td></tr>'
           ).join('') + '</tbody></table>';
 
       el('routes-panel').innerHTML = latest.evaluatedRoutes.length === 0
         ? '<div class="empty">No candidate routes generated.</div>'
-        : '<table><thead><tr><th>Route</th><th>Kind</th><th>Out / MinOut (USD)</th><th>Gas Cost</th><th>Pool Fee Incl.</th><th>Net Profit (USD)</th><th>Status &amp; Reasons</th></tr></thead><tbody>' +
+        : '<table><thead><tr><th>Route</th><th>Kind</th><th>Out / MinOut (USD)</th><th>Price Impact</th><th>Gas Cost</th><th>Pool Fee Incl.</th><th>Net Profit (USD)</th><th>Status &amp; Diagnostics</th></tr></thead><tbody>' +
           latest.evaluatedRoutes.map((r) => {
             const q = r.quote;
             const p = r.profitability;
+            const d = r.diagnostics;
             const statusTag = r.accepted
               ? '<span class="badge ok">ACCEPTED</span>'
               : '<span class="badge bad">REJECTED</span>';
             const reasons = (r.rejectionReasons || []).join('; ');
+            const causes = d && Array.isArray(d.diagnosticCauses) && d.diagnosticCauses.length > 0
+              ? 'Causes: ' + d.diagnosticCauses.join(', ')
+              : '';
+            const impactPct = d && d.routePriceImpactBps !== undefined
+              ? (Number(d.routePriceImpactBps) / 100).toFixed(2) + '%'
+              : '-';
             const outCell = q
               ? '<span title="' + escapeHtml(formatUsd(q.amountOut, 6, true) + ' / ' + formatUsd(q.minAmountOut, 6, true)) + '">' +
                 escapeHtml(formatUsd(q.amountOut, 6) + ' / ' + formatUsd(q.minAmountOut, 6)) + '</span>'
@@ -289,9 +299,10 @@ function renderDashboardHtml(): string {
                 escapeHtml(formatUsd(p.netProfit, 6)) + '</span>'
               : '-';
             return '<tr><td>' + escapeHtml(r.route.id) + '</td><td>' + escapeHtml(r.route.kind) + '</td><td>' +
-              outCell + '</td><td>' + gasCell + '</td><td>' +
+              outCell + '</td><td>' + escapeHtml(impactPct) + '</td><td>' + gasCell + '</td><td>' +
               (q ? escapeHtml(String(q.poolFeeIncludedInOutput)) : '-') + '</td><td>' +
               netCell + '</td><td>' + statusTag +
+              (causes ? '<div style="color:var(--accent);margin-top:4px">' + escapeHtml(causes) + '</div>' : '') +
               (reasons ? '<div style="color:var(--muted);margin-top:4px">' + escapeHtml(reasons) + '</div>' : '') +
               '</td></tr>';
           }).join('') + '</tbody></table>';

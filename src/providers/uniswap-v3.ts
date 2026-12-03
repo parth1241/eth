@@ -82,6 +82,21 @@ const uniswapV3PoolAbi = [
     stateMutability: "view",
     inputs: [],
     outputs: [{ name: "", type: "uint128" }]
+  },
+  {
+    type: "function",
+    name: "slot0",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [
+      { name: "sqrtPriceX96", type: "uint160" },
+      { name: "tick", type: "int24" },
+      { name: "observationIndex", type: "uint16" },
+      { name: "observationCardinality", type: "uint16" },
+      { name: "observationCardinalityNext", type: "uint16" },
+      { name: "feeProtocol", type: "uint8" },
+      { name: "unlocked", type: "bool" }
+    ]
   }
 ] as const;
 
@@ -223,12 +238,13 @@ export async function discoverUniswapV3Pools(
 
     await assertContractHasCode(client, poolAddress, blockNumber, `UniswapV3 pool (fee=${fee})`);
 
-    const [poolFactory, token0, token1, poolFee, liquidity] = await Promise.all([
+    const [poolFactory, token0, token1, poolFee, liquidity, slot0] = await Promise.all([
       client.readContract({ address: poolAddress, abi: uniswapV3PoolAbi, functionName: "factory", blockNumber }),
       client.readContract({ address: poolAddress, abi: uniswapV3PoolAbi, functionName: "token0", blockNumber }),
       client.readContract({ address: poolAddress, abi: uniswapV3PoolAbi, functionName: "token1", blockNumber }),
       client.readContract({ address: poolAddress, abi: uniswapV3PoolAbi, functionName: "fee", blockNumber }),
-      client.readContract({ address: poolAddress, abi: uniswapV3PoolAbi, functionName: "liquidity", blockNumber })
+      client.readContract({ address: poolAddress, abi: uniswapV3PoolAbi, functionName: "liquidity", blockNumber }),
+      client.readContract({ address: poolAddress, abi: uniswapV3PoolAbi, functionName: "slot0", blockNumber })
     ]);
 
     if (!addressesEqual(poolFactory, factory)) {
@@ -240,7 +256,15 @@ export async function discoverUniswapV3Pools(
     if (!matchesTokenPair(tokenA, tokenB, token0, token1)) {
       throw new Error(`Pool ${poolAddress} token pair mismatch`);
     }
-    if (liquidity <= 0n) {
+    const sqrtPriceX96 = slot0[0];
+    if (liquidity <= 0n || sqrtPriceX96 <= 0n) {
+      continue;
+    }
+
+    // Virtual active-tick reserves in token0 and token1 base units: x = L*2^96/sqrtP, y = L*sqrtP/2^96.
+    const effectiveReserve0 = (liquidity << 96n) / sqrtPriceX96;
+    const effectiveReserve1 = (liquidity * sqrtPriceX96) >> 96n;
+    if (effectiveReserve0 <= 0n || effectiveReserve1 <= 0n) {
       continue;
     }
 
@@ -253,8 +277,11 @@ export async function discoverUniswapV3Pools(
       token1,
       feeTierPpm: fee,
       feeBps: fee / 100,
+      rawLiquidityMetricKind: "v3-active-liquidity",
       liquidityMetric0: liquidity,
-      liquidityMetric1: 0n,
+      liquidityMetric1: sqrtPriceX96,
+      effectiveReserve0,
+      effectiveReserve1,
       blockNumber
     });
   }

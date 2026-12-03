@@ -1,10 +1,16 @@
 import type { Address, PublicClient } from "viem";
 import { ethereum } from "../config/ethereum.js";
-import { canonicalProtocols } from "../config/protocols.js";
 import { assertSimulationSafety } from "../config/safety.js";
 import { tokens as defaultTokens, type TokenConfig } from "../config/tokens.js";
 import {
-  deriveEthPriceInQuoteWad,
+  buildLegDiagnostics,
+  buildRouteCostAttribution,
+  computePriceImpactBps,
+  type LegDiagnostic,
+  type RouteCostAttribution,
+  type TradeSizeEvaluation
+} from "../engine/diagnostics.js";
+import {
   evaluateProfitability,
   type ProfitabilityResult
 } from "../engine/profitability.js";
@@ -14,6 +20,10 @@ import {
   type SimulationGasTarget
 } from "../execution/gasEstimator.js";
 import { inspectAaveReserve, type AaveReserveSnapshot } from "../providers/aave.js";
+import {
+  resolveChainlinkEthPriceInQuoteWad,
+  resolveTokenUsdPricesWad
+} from "../providers/chainlink.js";
 import type {
   DexQuoteProvider,
   LegQuoteRecord,
@@ -25,6 +35,7 @@ import { uniswapV2Provider } from "../providers/uniswap-v2.js";
 import { uniswapV3Provider } from "../providers/uniswap-v3.js";
 import { addressesEqual, computeMinAmountOut } from "../providers/verify.js";
 import { discoverCandidateRoutes, type RouteDiscoveryBounds } from "./discovery.js";
+import { buildTokenMap, rankPoolsByNormalizedDepth } from "./poolRanking.js";
 import type { CandidateRoute } from "./routes.js";
 
 export interface EvaluatedRoute {
@@ -32,6 +43,9 @@ export interface EvaluatedRoute {
   quote?: RouteQuoteRecord;
   profitability?: ProfitabilityResult;
   gasEstimationSource?: GasEstimationSource;
+  legDiagnostics?: readonly LegDiagnostic[];
+  sizeEvaluations?: readonly TradeSizeEvaluation[];
+  diagnostics?: RouteCostAttribution;
   accepted: boolean;
   rejectionReasons: string[];
 }
@@ -47,6 +61,7 @@ export interface ScanReport {
   borrowAmount: bigint;
   maxFeePerGasWei: bigint;
   ethPriceInQuoteWad: bigint;
+  ethPriceSource: "weth-identity" | "chainlink" | "explicit-override";
   aaveSnapshot: AaveReserveSnapshot;
   verifiedDeployments: readonly VerifiedProtocolDeployment[];
   verifiedPools: readonly VerifiedPool[];
@@ -68,74 +83,149 @@ export interface ScanOptions {
   tokens?: readonly TokenConfig[];
   providers?: readonly DexQuoteProvider[];
   discoveryBounds?: Partial<RouteDiscoveryBounds>;
+  /** Trade sizes to screen per route (defaults to 1%, 10%, and 100% of borrowAmount). */
+  screeningAmounts?: readonly bigint[];
+  /** Optional minimum normalized pool USD depth (scaled 1e18) to screen out dust pools. */
+  minPoolDepthUsdWad?: bigint;
   slippageBps?: bigint;
   minProfit?: bigint;
   maxQuoteAgeMs?: number;
   maxBlockLag?: bigint;
   /** Optional override for gas price in wei (if omitted, read from RPC). */
   maxFeePerGasWei?: bigint;
-  /** Optional override for ETH price in quote token WAD (if omitted, quoted from verified WETH->borrowAsset pool). */
+  /** Optional override for ETH price in quote token WAD (if omitted, read from validated Chainlink feeds). */
   ethPriceInQuoteWad?: bigint;
+  /** Optional override for token USD prices (scaled 1e18) used for pool ranking. */
+  tokenUsdPricesWad?: ReadonlyMap<string, bigint>;
   /** Optional deployed simulation receiver target for live eth_estimateGas measurements. */
   simulationTarget?: SimulationGasTarget;
   nowMs?: number;
 }
 
-const ONE_WETH = 10n ** 18n;
+const WAD = 10n ** 18n;
 
-async function resolveEthPriceInQuoteWad(
-  client: PublicClient,
-  borrowToken: TokenConfig,
-  verifiedPools: readonly VerifiedPool[],
-  providersByDex: ReadonlyMap<string, DexQuoteProvider>,
-  blockNumber: bigint,
-  blockTimestampSec: bigint,
-  slippageBps: bigint,
-  expectedChainId: number,
-  nowMs: number
-): Promise<bigint> {
-  if (addressesEqual(borrowToken.address, canonicalProtocols.weth9)) {
-    return ONE_WETH;
+interface ScreeningSizeSpec {
+  label: string;
+  amount: bigint;
+}
+
+function buildScreeningSizes(
+  borrowAmount: bigint,
+  customAmounts?: readonly bigint[]
+): ScreeningSizeSpec[] {
+  if (customAmounts && customAmounts.length > 0) {
+    const valid = customAmounts.filter((a) => a > 0n && a < borrowAmount);
+    const uniqueSorted = [...new Set(valid)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const specs: ScreeningSizeSpec[] = uniqueSorted.map((amt) => {
+      const pct = (amt * 100n) / borrowAmount;
+      return { label: pct > 0n ? `${pct}%` : `${amt}`, amount: amt };
+    });
+    specs.push({ label: "100%", amount: borrowAmount });
+    return specs;
   }
 
-  const wethPools = verifiedPools
-    .filter(
-      (p) =>
-        (addressesEqual(p.token0, canonicalProtocols.weth9) && addressesEqual(p.token1, borrowToken.address)) ||
-        (addressesEqual(p.token1, canonicalProtocols.weth9) && addressesEqual(p.token0, borrowToken.address))
-    )
-    .sort((a, b) => (b.liquidityMetric0 > a.liquidityMetric0 ? 1 : b.liquidityMetric0 < a.liquidityMetric0 ? -1 : 0));
+  const specs: ScreeningSizeSpec[] = [];
+  const onePct = borrowAmount / 100n;
+  const tenPct = borrowAmount / 10n;
+  if (onePct > 0n && onePct < borrowAmount) {
+    specs.push({ label: "1%", amount: onePct });
+  }
+  if (tenPct > onePct && tenPct < borrowAmount) {
+    specs.push({ label: "10%", amount: tenPct });
+  }
+  specs.push({ label: "100%", amount: borrowAmount });
+  return specs;
+}
 
-  for (const pool of wethPools) {
-    const provider = providersByDex.get(pool.dex);
-    if (!provider) continue;
+async function quoteRouteAtAmount(params: {
+  client: PublicClient;
+  route: CandidateRoute;
+  borrowAsset: Address;
+  amountIn: bigint;
+  poolsByAddress: ReadonlyMap<string, VerifiedPool>;
+  providersByDex: ReadonlyMap<string, DexQuoteProvider>;
+  legQuoteCache: Map<string, Promise<LegQuoteRecord>>;
+  chainId: number;
+  blockNumber: bigint;
+  blockTimestampSec: bigint;
+  slippageBps: bigint;
+  expectedChainId: number;
+  nowMs: number;
+}): Promise<{ quote?: RouteQuoteRecord; failureReason?: string }> {
+  const legQuotes: LegQuoteRecord[] = [];
+  let currentAmountIn = params.amountIn;
+
+  for (let legIndex = 0; legIndex < params.route.legs.length; legIndex++) {
+    const leg = params.route.legs[legIndex]!;
+    const pool = params.poolsByAddress.get(leg.poolOrRouteId.toLowerCase());
+    const provider = params.providersByDex.get(leg.dex);
+    if (!pool || !provider) {
+      return { failureReason: `leg ${legIndex} references unverified pool or provider` };
+    }
+
+    const cacheKey = `${pool.dex}:${pool.poolAddress.toLowerCase()}:${leg.tokenIn.toLowerCase()}:${leg.tokenOut.toLowerCase()}:${currentAmountIn.toString()}`;
     try {
-      const quote = await provider.quoteExactInput(client, pool, {
-        routeId: "eth-price-oracle-quote",
-        legIndex: 0,
-        tokenIn: canonicalProtocols.weth9,
-        tokenOut: borrowToken.address,
-        amountIn: ONE_WETH,
-        blockNumber,
-        blockTimestampSec,
-        slippageBps,
-        expectedChainId,
-        nowMs
-      });
-      if (quote.amountOut > 0n) {
-        return deriveEthPriceInQuoteWad(ONE_WETH, quote.amountOut, borrowToken.decimals);
+      let quotePromise = params.legQuoteCache.get(cacheKey);
+      if (!quotePromise) {
+        quotePromise = provider.quoteExactInput(params.client, pool, {
+          routeId: params.route.id,
+          legIndex,
+          tokenIn: leg.tokenIn,
+          tokenOut: leg.tokenOut,
+          amountIn: currentAmountIn,
+          blockNumber: params.blockNumber,
+          blockTimestampSec: params.blockTimestampSec,
+          slippageBps: params.slippageBps,
+          expectedChainId: params.expectedChainId,
+          nowMs: params.nowMs
+        });
+        params.legQuoteCache.set(cacheKey, quotePromise);
       }
-    } catch {
-      // Try next verified WETH pool
+      const cachedQuote = await quotePromise;
+      const legQuote: LegQuoteRecord = {
+        ...cachedQuote,
+        routeId: params.route.id,
+        legIndex
+      };
+      legQuotes.push(legQuote);
+      currentAmountIn = legQuote.amountOut;
+    } catch (error: unknown) {
+      params.legQuoteCache.delete(cacheKey);
+      const message = error instanceof Error ? error.message : String(error);
+      return { failureReason: `leg ${legIndex} quote failed: ${message}` };
     }
   }
 
-  throw new Error(`Unable to derive verified on-chain ETH price in ${borrowToken.symbol} at block ${blockNumber}`);
+  const quotedOut = legQuotes[legQuotes.length - 1]!.amountOut;
+  const minOut = computeMinAmountOut(quotedOut, params.slippageBps);
+  const poolFeeIncludedInOutput = legQuotes.every((q) => q.poolFeeIncludedInOutput);
+  const quotedAtMs = Math.min(...legQuotes.map((q) => q.quotedAtMs));
+  const summedGas = legQuotes.reduce((acc, q) => acc + q.gasEstimate, 0n);
+
+  return {
+    quote: {
+      chainId: params.chainId,
+      blockNumber: params.blockNumber,
+      blockTimestampSec: params.blockTimestampSec,
+      quotedAtMs,
+      routeId: params.route.id,
+      routeKind: params.route.kind,
+      borrowAsset: params.borrowAsset,
+      amountIn: params.amountIn,
+      amountOut: quotedOut,
+      minAmountOut: minOut,
+      slippageBps: params.slippageBps,
+      poolFeeIncludedInOutput,
+      totalGasEstimate: summedGas,
+      legs: legQuotes
+    }
+  };
 }
 
 /**
- * Runs a read-only, block-pinned scan across Aave V3 and verified DEX providers.
- * Compares quote block against the live chain head and estimates full-route simulation gas.
+ * Runs a read-only, block-pinned scan across Aave V3, Chainlink feeds, and verified DEX providers.
+ * Ranks pools by normalized depth, screens multiple trade sizes, computes per-leg and full-route
+ * price impact, and classifies rejection causes without manipulating quotes.
  */
 export async function scanPinnedBlock(
   client: PublicClient,
@@ -144,9 +234,10 @@ export async function scanPinnedBlock(
   const safety = assertSimulationSafety();
   const expectedChainId = options.allowedChainId ?? ethereum.chainId;
   const tokenList = options.tokens ?? defaultTokens;
-  const borrowToken = tokenList.find(
-    (t) => t.enabledForScanning && addressesEqual(t.address, options.borrowAsset)
-  );
+  const enabledTokens = tokenList.filter((t) => t.enabledForScanning);
+  const tokensByAddress = buildTokenMap(enabledTokens);
+
+  const borrowToken = enabledTokens.find((t) => addressesEqual(t.address, options.borrowAsset));
   if (!borrowToken) {
     throw new Error(`Borrow asset ${options.borrowAsset} is not configured and enabled for scanning`);
   }
@@ -173,8 +264,39 @@ export async function scanPinnedBlock(
     providers.map((provider) => provider.verifyDeployment(client, blockNumber, expectedChainId))
   );
 
-  // Discover verified pools across enabled token pairs.
-  const enabledTokens = tokenList.filter((t) => t.enabledForScanning);
+  // Resolve ETH->quote price and token USD prices via validated Chainlink feeds (never cross-DEX sorting).
+  let ethPriceInQuoteWad: bigint;
+  let ethPriceSource: ScanReport["ethPriceSource"];
+  if (options.ethPriceInQuoteWad !== undefined) {
+    if (options.ethPriceInQuoteWad <= 0n) {
+      throw new Error("ethPriceInQuoteWad override must be positive");
+    }
+    ethPriceInQuoteWad = options.ethPriceInQuoteWad;
+    ethPriceSource = "explicit-override";
+  } else {
+    const resolved = await resolveChainlinkEthPriceInQuoteWad(
+      client,
+      borrowToken,
+      blockNumber,
+      blockTimestampSec,
+      expectedChainId
+    );
+    ethPriceInQuoteWad = resolved.ethPriceInQuoteWad;
+    ethPriceSource = resolved.source;
+  }
+
+  let tokenUsdPricesWad = options.tokenUsdPricesWad;
+  if (!tokenUsdPricesWad && options.ethPriceInQuoteWad === undefined) {
+    tokenUsdPricesWad = await resolveTokenUsdPricesWad(
+      client,
+      enabledTokens,
+      blockNumber,
+      blockTimestampSec,
+      expectedChainId
+    );
+  }
+
+  // Discover verified pools across enabled token pairs and rank by normalized USD/token depth.
   const poolDiscoveryPromises: Array<Promise<VerifiedPool[]>> = [];
   for (let i = 0; i < enabledTokens.length; i++) {
     for (let j = i + 1; j < enabledTokens.length; j++) {
@@ -185,30 +307,31 @@ export async function scanPinnedBlock(
       }
     }
   }
-  const verifiedPools = (await Promise.all(poolDiscoveryPromises)).flat();
+  const discoveredRawPools = (await Promise.all(poolDiscoveryPromises)).flat();
+  const rankedPools = rankPoolsByNormalizedDepth(
+    discoveredRawPools,
+    enabledTokens,
+    tokenUsdPricesWad
+  );
+
+  const verifiedPools =
+    options.minPoolDepthUsdWad !== undefined
+      ? rankedPools.filter(
+          (p) => p.normalizedDepthUsdWad === undefined || p.normalizedDepthUsdWad >= options.minPoolDepthUsdWad!
+        )
+      : rankedPools;
+
   const poolsByAddress = new Map<string, VerifiedPool>(
     verifiedPools.map((p) => [p.poolAddress.toLowerCase(), p])
   );
 
   const maxFeePerGasWei = options.maxFeePerGasWei ?? await client.getGasPrice();
-  const ethPriceInQuoteWad =
-    options.ethPriceInQuoteWad ??
-    await resolveEthPriceInQuoteWad(
-      client,
-      borrowToken,
-      verifiedPools,
-      providersByDex,
-      blockNumber,
-      blockTimestampSec,
-      slippageBps,
-      expectedChainId,
-      nowMs
-    );
 
   const candidateRoutes = discoverCandidateRoutes({
     borrowAsset: borrowToken.address,
     tokens: enabledTokens,
     verifiedPools,
+    ...(tokenUsdPricesWad ? { tokenUsdPricesWad } : {}),
     ...(options.discoveryBounds ? { bounds: options.discoveryBounds } : {})
   });
 
@@ -219,96 +342,112 @@ export async function scanPinnedBlock(
   if (!aaveSnapshot.flashLoanEnabled) aaveFailureReasons.push("Aave flash loans disabled for reserve");
   if (!aaveSnapshot.requestedAmountAvailable) aaveFailureReasons.push("Insufficient Aave reserve liquidity");
 
-  // Quote all candidate routes at the pinned block first, then verify freshness against live chain head.
-  const pendingEvaluations: Array<{
+  const screeningSizes = buildScreeningSizes(options.borrowAmount, options.screeningAmounts);
+
+  interface PendingRouteEval {
     route: CandidateRoute;
     rejectionReasons: string[];
-    routeQuote?: RouteQuoteRecord;
+    probeQuote?: RouteQuoteRecord;
+    targetQuote?: RouteQuoteRecord;
     gasEstimateResult?: Awaited<ReturnType<typeof estimateFullRouteSimulationGas>>;
-  }> = [];
+    sizeQuotes: Array<{
+      spec: ScreeningSizeSpec;
+      quote?: RouteQuoteRecord;
+      failureReason?: string;
+      gasUnits?: bigint;
+    }>;
+  }
 
-  for (const route of candidateRoutes) {
-    const rejectionReasons: string[] = [...aaveFailureReasons];
-    const legQuotes: LegQuoteRecord[] = [];
-    let currentAmountIn = options.borrowAmount;
-    let quoteFailed = false;
+  const pendingEvaluations: PendingRouteEval[] = [];
+  const legQuoteCache = new Map<string, Promise<LegQuoteRecord>>();
+  const ROUTE_CONCURRENCY = 6;
 
-    for (let legIndex = 0; legIndex < route.legs.length; legIndex++) {
-      const leg = route.legs[legIndex]!;
-      const pool = poolsByAddress.get(leg.poolOrRouteId.toLowerCase());
-      const provider = providersByDex.get(leg.dex);
-      if (!pool || !provider) {
-        rejectionReasons.push(`leg ${legIndex} references unverified pool or provider`);
-        quoteFailed = true;
-        break;
-      }
+  for (let i = 0; i < candidateRoutes.length; i += ROUTE_CONCURRENCY) {
+    const batch = candidateRoutes.slice(i, i + ROUTE_CONCURRENCY);
+    const batchResults = await Promise.all(
+      batch.map(async (route): Promise<PendingRouteEval> => {
+        const rejectionReasons: string[] = [...aaveFailureReasons];
+        const sizeQuotes = await Promise.all(
+          screeningSizes.map(async (spec) => {
+            const quoted = await quoteRouteAtAmount({
+              client,
+              route,
+              borrowAsset: borrowToken.address,
+              amountIn: spec.amount,
+              poolsByAddress,
+              providersByDex,
+              legQuoteCache,
+              chainId,
+              blockNumber,
+              blockTimestampSec,
+              slippageBps,
+              expectedChainId,
+              nowMs
+            });
 
-      try {
-        const legQuote = await provider.quoteExactInput(client, pool, {
-          routeId: route.id,
-          legIndex,
-          tokenIn: leg.tokenIn,
-          tokenOut: leg.tokenOut,
-          amountIn: currentAmountIn,
-          blockNumber,
-          blockTimestampSec,
-          slippageBps,
-          expectedChainId,
-          nowMs
+            if (!quoted.quote) {
+              return {
+                spec,
+                ...(quoted.failureReason ? { failureReason: quoted.failureReason } : {})
+              };
+            }
+
+            const isTargetSize = spec.amount === options.borrowAmount;
+            const gasEstimateResult = await estimateFullRouteSimulationGas({
+              routeQuote: quoted.quote,
+              ...(isTargetSize && options.simulationTarget
+                ? { client, simulationTarget: options.simulationTarget }
+                : {}),
+              nowMs,
+              maxQuoteAgeMs
+            });
+
+            return {
+              spec,
+              quote: {
+                ...quoted.quote,
+                totalGasEstimate: gasEstimateResult.gasUnits
+              },
+              gasUnits: gasEstimateResult.gasUnits
+            };
+          })
+        );
+
+        const probeEntry = sizeQuotes[0]?.quote;
+        const targetEntry = sizeQuotes[sizeQuotes.length - 1];
+        if (!targetEntry?.quote) {
+          rejectionReasons.push(targetEntry?.failureReason ?? "target trade-size quote failed");
+          return {
+            route,
+            rejectionReasons,
+            ...(probeEntry ? { probeQuote: probeEntry } : {}),
+            sizeQuotes
+          };
+        }
+
+        const targetGas = await estimateFullRouteSimulationGas({
+          routeQuote: targetEntry.quote,
+          ...(options.simulationTarget ? { client, simulationTarget: options.simulationTarget } : {}),
+          nowMs,
+          maxQuoteAgeMs
         });
-        legQuotes.push(legQuote);
-        currentAmountIn = legQuote.amountOut;
-      } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        rejectionReasons.push(`leg ${legIndex} quote failed: ${message}`);
-        quoteFailed = true;
-        break;
-      }
-    }
 
-    if (quoteFailed || legQuotes.length !== route.legs.length) {
-      pendingEvaluations.push({ route, rejectionReasons });
-      continue;
-    }
-
-    const quotedOut = legQuotes[legQuotes.length - 1]!.amountOut;
-    const minOut = computeMinAmountOut(quotedOut, slippageBps);
-    const poolFeeIncludedInOutput = legQuotes.every((q) => q.poolFeeIncludedInOutput);
-    const quotedAtMs = Math.min(...legQuotes.map((q) => q.quotedAtMs));
-
-    const prelimQuote: RouteQuoteRecord = {
-      chainId,
-      blockNumber,
-      blockTimestampSec,
-      quotedAtMs,
-      routeId: route.id,
-      routeKind: route.kind,
-      borrowAsset: borrowToken.address,
-      amountIn: options.borrowAmount,
-      amountOut: quotedOut,
-      minAmountOut: minOut,
-      slippageBps,
-      poolFeeIncludedInOutput,
-      totalGasEstimate: 0n,
-      legs: legQuotes
-    };
-
-    const gasEstimateResult = await estimateFullRouteSimulationGas({
-      routeQuote: prelimQuote,
-      ...(options.simulationTarget ? { client, simulationTarget: options.simulationTarget } : {}),
-      nowMs,
-      maxQuoteAgeMs
-    });
-
-    pendingEvaluations.push({
-      route,
-      rejectionReasons,
-      routeQuote: {
-        ...prelimQuote,
-        totalGasEstimate: gasEstimateResult.gasUnits
-      },
-      gasEstimateResult
-    });
+        return {
+          route,
+          rejectionReasons,
+          ...(probeEntry && probeEntry.amountIn < targetEntry.quote.amountIn
+            ? { probeQuote: probeEntry }
+            : {}),
+          targetQuote: {
+            ...targetEntry.quote,
+            totalGasEstimate: targetGas.gasUnits
+          },
+          gasEstimateResult: targetGas,
+          sizeQuotes
+        };
+      })
+    );
+    pendingEvaluations.push(...batchResults);
   }
 
   // Compare pinned quote block against actual latest chain head (never against itself).
@@ -316,9 +455,71 @@ export async function scanPinnedBlock(
   const blockLag = headBlockNumber - blockNumber;
 
   const evaluatedRoutes: EvaluatedRoute[] = pendingEvaluations.map((entry) => {
-    if (!entry.routeQuote || !entry.gasEstimateResult) {
+    const sizeEvaluations: TradeSizeEvaluation[] = entry.sizeQuotes.map((sq) => {
+      if (!sq.quote || sq.gasUnits === undefined) {
+        return {
+          sizeLabel: sq.spec.label,
+          tradeSizeAmount: sq.spec.amount,
+          isProfitable: false,
+          ...(sq.failureReason ? { quoteFailedReason: sq.failureReason } : {})
+        };
+      }
+      const sizeProf = evaluateProfitability({
+        borrowedAmount: sq.spec.amount,
+        quotedReturn: sq.quote.amountOut,
+        minQuotedReturn: sq.quote.minAmountOut,
+        quoteIncludesPoolFees: sq.quote.poolFeeIncludedInOutput,
+        flashLoanPremiumBps: aaveSnapshot.flashLoanPremiumBps,
+        gasUnits: sq.gasUnits,
+        maxFeePerGasWei,
+        ethPriceInQuoteWad,
+        quoteTokenDecimals: borrowToken.decimals,
+        minProfit,
+        maxQuoteAgeMs,
+        quoteTimestampMs: sq.quote.quotedAtMs,
+        nowMs,
+        quoteBlockNumber: blockNumber,
+        currentBlockNumber: headBlockNumber,
+        maxBlockLag
+      });
+
+      const probeRate =
+        entry.probeQuote && entry.probeQuote.amountIn > 0n
+          ? (entry.probeQuote.amountOut * WAD) / entry.probeQuote.amountIn
+          : undefined;
+      const sizeRate = (sq.quote.amountOut * WAD) / sq.quote.amountIn;
+      const routeImpactBps =
+        probeRate !== undefined ? computePriceImpactBps(probeRate, sizeRate) : 0n;
+
+      return {
+        sizeLabel: sq.spec.label,
+        tradeSizeAmount: sq.spec.amount,
+        quotedReturn: sq.quote.amountOut,
+        minQuotedReturn: sq.quote.minAmountOut,
+        routePriceImpactBps: routeImpactBps,
+        netProfit: sizeProf.netProfit,
+        isProfitable: sizeProf.isProfitable && aaveFailureReasons.length === 0
+      };
+    });
+
+    if (!entry.targetQuote || !entry.gasEstimateResult) {
+      const diagnostics = buildRouteCostAttribution({
+        borrowedAmount: options.borrowAmount,
+        ...(entry.probeQuote ? { probeQuote: entry.probeQuote } : {}),
+        minProfit,
+        rejectionReasons: entry.rejectionReasons,
+        quoteFailed: true,
+        aaveLiquidityInsufficient: !aaveSnapshot.requestedAmountAvailable,
+        aaveReserveNotReady:
+          !aaveSnapshot.reserveActive ||
+          aaveSnapshot.reserveFrozen ||
+          aaveSnapshot.reservePaused ||
+          !aaveSnapshot.flashLoanEnabled
+      });
       return {
         route: entry.route,
+        sizeEvaluations,
+        diagnostics,
         accepted: false,
         rejectionReasons: entry.rejectionReasons
       };
@@ -326,9 +527,9 @@ export async function scanPinnedBlock(
 
     const profitability = evaluateProfitability({
       borrowedAmount: options.borrowAmount,
-      quotedReturn: entry.routeQuote.amountOut,
-      minQuotedReturn: entry.routeQuote.minAmountOut,
-      quoteIncludesPoolFees: entry.routeQuote.poolFeeIncludedInOutput,
+      quotedReturn: entry.targetQuote.amountOut,
+      minQuotedReturn: entry.targetQuote.minAmountOut,
+      quoteIncludesPoolFees: entry.targetQuote.poolFeeIncludedInOutput,
       flashLoanPremiumBps: aaveSnapshot.flashLoanPremiumBps,
       gasUnits: entry.gasEstimateResult.gasUnits,
       maxFeePerGasWei,
@@ -336,7 +537,7 @@ export async function scanPinnedBlock(
       quoteTokenDecimals: borrowToken.decimals,
       minProfit,
       maxQuoteAgeMs,
-      quoteTimestampMs: entry.routeQuote.quotedAtMs,
+      quoteTimestampMs: entry.targetQuote.quotedAtMs,
       nowMs,
       quoteBlockNumber: blockNumber,
       currentBlockNumber: headBlockNumber,
@@ -345,12 +546,34 @@ export async function scanPinnedBlock(
 
     const rejectionReasons = [...entry.rejectionReasons, ...profitability.rejectionReasons];
     const accepted = rejectionReasons.length === 0 && profitability.isProfitable;
+    const legDiagnostics = buildLegDiagnostics(
+      entry.targetQuote.legs,
+      tokensByAddress,
+      entry.probeQuote?.legs
+    );
+    const diagnostics = buildRouteCostAttribution({
+      borrowedAmount: options.borrowAmount,
+      targetQuote: entry.targetQuote,
+      ...(entry.probeQuote ? { probeQuote: entry.probeQuote } : {}),
+      profitability,
+      minProfit,
+      rejectionReasons,
+      aaveLiquidityInsufficient: !aaveSnapshot.requestedAmountAvailable,
+      aaveReserveNotReady:
+        !aaveSnapshot.reserveActive ||
+        aaveSnapshot.reserveFrozen ||
+        aaveSnapshot.reservePaused ||
+        !aaveSnapshot.flashLoanEnabled
+    });
 
     return {
       route: entry.route,
-      quote: entry.routeQuote,
+      quote: entry.targetQuote,
       profitability,
       gasEstimationSource: entry.gasEstimateResult.source,
+      legDiagnostics,
+      sizeEvaluations,
+      diagnostics,
       accepted,
       rejectionReasons
     };
@@ -369,6 +592,7 @@ export async function scanPinnedBlock(
     borrowAmount: options.borrowAmount,
     maxFeePerGasWei,
     ethPriceInQuoteWad,
+    ethPriceSource,
     aaveSnapshot,
     verifiedDeployments,
     verifiedPools,

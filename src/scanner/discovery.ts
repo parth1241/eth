@@ -3,6 +3,7 @@ import type { TokenConfig } from "../config/tokens.js";
 import type { VerifiedPool } from "../providers/types.js";
 import { addressesEqual } from "../providers/verify.js";
 import { validateRoute, type CandidateRoute, type SwapLeg } from "./routes.js";
+import { rankPoolsByNormalizedDepth } from "./poolRanking.js";
 
 export interface RouteDiscoveryBounds {
   maxPoolsPerPair: number;
@@ -22,6 +23,7 @@ export interface RouteDiscoveryParams {
   borrowAsset: Address;
   tokens: readonly TokenConfig[];
   verifiedPools: readonly VerifiedPool[];
+  tokenUsdPricesWad?: ReadonlyMap<string, bigint>;
   bounds?: Partial<RouteDiscoveryBounds>;
 }
 
@@ -81,7 +83,7 @@ export function discoverCandidateRoutes(params: RouteDiscoveryParams): Candidate
   }
 
   // Group verified pools by canonical pair key, keeping top maxPoolsPerPair PER DEX
-  // so high-precision liquidity metrics (e.g. V3 uint128) never crowd out other DEXes (e.g. V2 reserves).
+  // ranked by normalized token/USD depth (never raw V2 reserves vs V3 active liquidity).
   const poolsByPairAndDex = new Map<string, Map<string, VerifiedPool[]>>();
   for (const pool of params.verifiedPools) {
     const key = pairKey(pool.token0, pool.token1);
@@ -99,15 +101,17 @@ export function discoverCandidateRoutes(params: RouteDiscoveryParams): Candidate
   for (const [key, byDex] of poolsByPairAndDex.entries()) {
     const selected: VerifiedPool[] = [];
     for (const dexList of byDex.values()) {
-      dexList.sort((a, b) => {
-        if (a.liquidityMetric0 === b.liquidityMetric0) {
-          return a.poolAddress.toLowerCase().localeCompare(b.poolAddress.toLowerCase());
-        }
-        return b.liquidityMetric0 > a.liquidityMetric0 ? 1 : -1;
-      });
-      selected.push(...dexList.slice(0, bounds.maxPoolsPerPair));
+      const ranked = rankPoolsByNormalizedDepth(
+        dexList,
+        enabledTokens,
+        params.tokenUsdPricesWad
+      );
+      selected.push(...ranked.slice(0, bounds.maxPoolsPerPair));
     }
-    poolsByPair.set(key, selected);
+    poolsByPair.set(
+      key,
+      rankPoolsByNormalizedDepth(selected, enabledTokens, params.tokenUsdPricesWad)
+    );
   }
 
   const getPools = (a: Address, b: Address): VerifiedPool[] =>
