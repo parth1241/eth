@@ -213,6 +213,8 @@ export async function discoverUniswapV2Pools(
       liquidityMetric1: reserve1,
       effectiveReserve0: reserve0,
       effectiveReserve1: reserve1,
+      isDepthApproximation: false,
+      normalizedDepthBasis: "v2-reserves",
       liquidityApproximationNote: "Constant-product pool reserves (reserve0 / reserve1).",
       blockNumber
     }

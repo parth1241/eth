@@ -316,8 +316,12 @@ function renderDashboardHtml(): string {
             const depthTxt = p.normalizedDepthUsdWad
               ? formatUsd(p.normalizedDepthUsdWad, 18)
               : String(p.liquidityMetric0);
-            const approxTxt = (p.rawLiquidityMetricKind || p.dex) +
-              (p.v3TickSpacing !== undefined ? ' | tickSpacing=' + p.v3TickSpacing : '') +
+            const approxTxt = (p.normalizedDepthBasis || p.rawLiquidityMetricKind || p.dex) +
+              (p.v3DepthBasis ? ' [' + p.v3DepthBasis + ']' : '') +
+              (p.v3TickSpacing !== undefined ? ' | gridSpacing=' + p.v3TickSpacing : '') +
+              (p.v3InitializedTickLower !== undefined && p.v3InitializedTickUpper !== undefined
+                ? ' | initBand=[' + p.v3InitializedTickLower + '..' + p.v3InitializedTickUpper + ']'
+                : '') +
               (p.liquidityApproximationNote ? ' — ' + p.liquidityApproximationNote : '');
             return '<tr><td>' + escapeHtml(p.dex) + '</td><td>' + escapeHtml(p.poolAddress) + '</td><td>' +
               escapeHtml(feeTxt) + '</td><td>' + escapeHtml(depthTxt) + '</td><td>' + escapeHtml(approxTxt) + '</td></tr>';
@@ -335,6 +339,9 @@ function renderDashboardHtml(): string {
         if (d) {
           html += '<h3>Expected Profit, Probe vs Full-Size &amp; Cost Breakdown</h3>';
           html += '<div class="note">' + escapeHtml(d.methodologyNote || '') + '</div>';
+          if (d.dexFeeApproximationNote) {
+            html += '<div class="note">' + escapeHtml(d.dexFeeApproximationNote) + '</div>';
+          }
           html += kvRow('Diagnostic Summary', d.diagnosticSummary || '-');
           if (d.probeQuotedReturn !== undefined) {
             html += kvRow('Probe Output (' + formatUsd(d.probeAmountIn || '0', 6) + ' in)', formatUsd(d.probeQuotedReturn, 6, true));
@@ -347,7 +354,7 @@ function renderDashboardHtml(): string {
           if (d.rawSpreadEstimate !== undefined) {
             html += kvRow('Estimated Raw Pre-Fee Spread', formatUsd(d.rawSpreadEstimate, 6, true));
           }
-          html += kvRow('Estimated DEX Trading Fees', formatUsd(d.dexFeesEstimate || '0', 6, true));
+          html += kvRow('Estimated DEX Trading Fees (Approx., ' + (d.dexFeeAttributionBasis || 'estimate') + ')', formatUsd(d.dexFeesEstimate || '0', 6, true));
           if (d.sizeDeteriorationLoss !== undefined) {
             html += kvRow('Size-Induced Deterioration Loss', formatUsd(d.sizeDeteriorationLoss, 6, true) + ' (' + formatBpsPct(d.sizeDeteriorationBps) + ')');
           }
@@ -370,8 +377,13 @@ function renderDashboardHtml(): string {
               ? '<span class="badge ok">PROFITABLE</span>'
               : s.quoteFailedReason
                 ? '<span class="badge warn">' + escapeHtml(s.quoteFailureKind || 'tech-error') + '</span>'
-                : '<span class="badge bad">REJECTED</span>';
-            const reasonTxt = s.quoteFailedReason || (Array.isArray(s.rejectionReasons) ? s.rejectionReasons.join('; ') : '');
+                : (s.aaveLiquidityAvailable === false)
+                  ? '<span class="badge warn">AAVE LIQUIDITY</span>'
+                  : '<span class="badge bad">REJECTED</span>';
+            const marketHint = (!s.isProfitable && s.aaveLiquidityAvailable === false && s.marketProfitable === true)
+              ? 'Market quotes profitable at this size; blocked by Aave reserve liquidity. '
+              : '';
+            const reasonTxt = marketHint + (s.quoteFailedReason || (Array.isArray(s.rejectionReasons) ? s.rejectionReasons.join('; ') : ''));
             return '<tr><td>' + escapeHtml(s.sizeLabel) + '</td><td>' +
               escapeHtml(formatUsd(s.tradeSizeAmount, 6)) + '</td><td>' +
               (s.quotedReturn !== undefined ? escapeHtml(formatUsd(s.quotedReturn, 6, true)) : '-') + '</td><td>' +

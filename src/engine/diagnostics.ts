@@ -2,18 +2,24 @@ import type { Address } from "viem";
 import type { TokenConfig } from "../config/tokens.js";
 import type { GasEstimationSource } from "../execution/gasEstimator.js";
 import type { DexId, LegQuoteRecord, RouteQuoteRecord } from "../providers/types.js";
+import { addressesEqual } from "../providers/verify.js";
 import { normalizeTokenAmountWad } from "../scanner/poolRanking.js";
 import type { ProfitabilityResult } from "./profitability.js";
 
 const WAD = 10n ** 18n;
 
-export type QuoteFailureKind = "insufficient-liquidity" | "rpc-provider-error";
+export type QuoteFailureKind =
+  | "insufficient-liquidity"
+  | "quote-contract-revert"
+  | "rpc-provider-error";
 
 export type RouteOutcomeKind = "accepted" | "market-rejection" | "technical-failure";
 
 export type DiagnosticCause =
   | "rpc-provider-error"
+  | "quote-contract-revert"
   | "aave-reserve-not-ready"
+  | "aave-insufficient-liquidity"
   | "insufficient-liquidity"
   | "bad-market-spread"
   | "dex-trading-fees"
@@ -23,6 +29,36 @@ export type DiagnosticCause =
   | "slippage-failure"
   | "stale-quote"
   | "stale-block";
+
+export interface LegFeeAttribution {
+  legIndex: number;
+  dex: DexId;
+  tokenIn: Address;
+  tokenInSymbol: string;
+  feeBps: number;
+  feeTierPpm: number;
+  /** Pool fee deducted in leg.tokenIn base units (rough protocol nominal rate). */
+  feeInTokenIn: bigint;
+  /** Estimated equivalent fee expressed in borrow-asset base units (approximation only). */
+  feeInBorrowAssetEstimate: bigint;
+  conversionSource:
+    | "same-as-borrow-asset"
+    | "chainlink-usd-conversion"
+    | "downstream-quote-implied"
+    | "rough-borrow-notional-fallback";
+}
+
+export type DexFeeAttributionBasis =
+  | "per-leg-oracle-converted"
+  | "per-leg-quote-implied"
+  | "rough-borrow-notional-estimate";
+
+export interface DexFeeAttributionResult {
+  totalFeesInBorrowEstimate: bigint;
+  perLegFeeEstimates: readonly LegFeeAttribution[];
+  basis: DexFeeAttributionBasis;
+  approximationNote: string;
+}
 
 export interface LegDiagnostic {
   legIndex: number;
@@ -56,6 +92,12 @@ export interface LegDiagnostic {
 export interface TradeSizeEvaluation {
   sizeLabel: string;
   tradeSizeAmount: bigint;
+  /** Whether the Aave reserve is active, unpaused, unfrozen, and flash-loan enabled. */
+  aaveReserveReady?: boolean;
+  /** Whether Aave reserve availableLiquidity >= tradeSizeAmount at this specific size. */
+  aaveLiquidityAvailable?: boolean;
+  /** Whether DEX quotes pass profitability & freshness independently of Aave liquidity availability. */
+  marketProfitable?: boolean;
   quotedReturn?: bigint;
   minQuotedReturn?: bigint;
   flashLoanPremium?: bigint;
@@ -79,11 +121,14 @@ export interface RouteCostAttribution {
   probeAmountIn?: bigint;
   /** Small-probe output extrapolated linearly to borrowedAmount (includes DEX fees + baseline spread). */
   probeExtrapolatedReturn?: bigint;
-  /** Estimated compounded DEX trading fees across legs in borrow-asset base units. */
+  /** Approximate DEX trading fees across legs converted to borrow-asset base units (estimate only, not exact). */
   dexFeesEstimate: bigint;
-  /** Estimated raw market spread before DEX fees (`probeExtrapolatedReturn + dexFeesEstimate - borrowedAmount`). */
+  dexFeeAttributionBasis: DexFeeAttributionBasis;
+  dexFeeApproximationNote: string;
+  perLegFeeEstimates?: readonly LegFeeAttribution[];
+  /** Estimated raw market spread before DEX fees (`probeExtrapolatedReturn + probeFeesScaled - borrowedAmount`). */
   rawSpreadEstimate?: bigint;
-  /** Baseline probe delta after DEX fees (`probeExtrapolatedReturn - borrowedAmount`). */
+  /** Baseline delta after DEX fees (`probeExtrapolatedReturn - borrowedAmount` or `targetOut - borrowedAmount`). */
   spreadAndFeesDelta?: bigint;
   /** Size-induced output deterioration (`probeExtrapolatedReturn - targetQuote.amountOut`). */
   sizeDeteriorationLoss?: bigint;
@@ -98,8 +143,10 @@ export interface RouteCostAttribution {
 }
 
 /**
- * Classifies a quote failure as either contract-level liquidity exhaustion / revert
- * or an RPC / transport / provider error so RPC errors are never mislabelled as insufficient liquidity.
+ * Classifies a quote failure cleanly into:
+ * - `rpc-provider-error`: transport, timeout, rate limit, wrong chain, unverified contract/bytecode
+ * - `insufficient-liquidity`: explicit AMM liquidity/output exhaustion (`SPL`, `INSUFFICIENT_LIQUIDITY`, etc.)
+ * - `quote-contract-revert`: contract execution revert not caused by known liquidity exhaustion
  */
 export function classifyQuoteError(error: unknown): QuoteFailureKind {
   const parts: string[] = [];
@@ -117,7 +164,7 @@ export function classifyQuoteError(error: unknown): QuoteFailureKind {
   const combined = parts.join(" ");
 
   if (
-    /HttpRequestError|TimeoutError|LimitExceeded|Too Many Requests|429|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|Wrong chain|references unverified|no bytecode|factory mismatch|WETH9? mismatch/i.test(
+    /HttpRequestError|TimeoutError|LimitExceeded|Too Many Requests|\b429\b|\b502\b|\b503\b|\b504\b|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|header not found|missing trie node|block not found|Wrong chain|references unverified|no bytecode|factory mismatch|WETH9? mismatch/i.test(
       combined
     )
   ) {
@@ -125,11 +172,19 @@ export function classifyQuoteError(error: unknown): QuoteFailureKind {
   }
 
   if (
-    /ExecutionRevertedError|ContractFunctionRevertedError|reverted|SPL|INSUFFICIENT_OUTPUT_AMOUNT|INSUFFICIENT_LIQUIDITY|non-positive amountOut|invalid amounts|zero liquidity/i.test(
+    /\bSPL\b|UniswapV2Library:\s*INSUFFICIENT_|INSUFFICIENT_OUTPUT_AMOUNT|INSUFFICIENT_INPUT_AMOUNT|INSUFFICIENT_LIQUIDITY|ZERO_LIQUIDITY|non-positive amountOut|zero output|zero liquidity|insufficient reserve/i.test(
       combined
     )
   ) {
     return "insufficient-liquidity";
+  }
+
+  if (
+    /ExecutionRevertedError|ContractFunctionRevertedError|ContractFunctionExecutionError|execution reverted|revert reason|\breverted\b|invalid amounts|\bSTF\b|\bLOK\b|\bAS\b|\bIIA\b/i.test(
+      combined
+    )
+  ) {
+    return "quote-contract-revert";
   }
 
   return "rpc-provider-error";
@@ -154,7 +209,10 @@ export function computeSizeDeteriorationBps(referenceRateWad: bigint, effectiveR
   return ((referenceRateWad - effectiveRateWad) * 10_000n) / referenceRateWad;
 }
 
-/** Estimates compounded DEX trading fees across legs in borrow-asset base units. */
+/**
+ * Rough constant-notional compounded DEX fee estimate across hops in borrow-asset units.
+ * Prefer `estimatePerLegDexFeesInBorrowAsset` when per-leg token amounts and oracle prices exist.
+ */
 export function estimateCompoundedDexFees(
   borrowedAmount: bigint,
   legs: readonly LegQuoteRecord[]
@@ -166,6 +224,121 @@ export function estimateCompoundedDexFees(
     remaining = (remaining * (10_000n - feeBps)) / 10_000n;
   }
   return borrowedAmount > remaining ? borrowedAmount - remaining : 0n;
+}
+
+const FEE_APPROX_NOTE_PREFIX =
+  "DEX fee attribution is an approximation (AMM pool fees interact non-linearly with price impact and concentrated liquidity ticks). ";
+
+/**
+ * Computes per-leg DEX fee estimates on each hop's actual `amountIn` (`tokenIn`)
+ * and converts intermediate-token fees back into borrow-asset base units via Chainlink USD
+ * prices (preferred) or route exit quote rates, flagging rough fallbacks explicitly.
+ */
+export function estimatePerLegDexFeesInBorrowAsset(params: {
+  borrowedAmount: bigint;
+  legs: readonly LegQuoteRecord[];
+  borrowAsset?: Address;
+  tokensByAddress?: ReadonlyMap<string, TokenConfig>;
+  tokenUsdPricesWad?: ReadonlyMap<string, bigint>;
+}): DexFeeAttributionResult {
+  const { borrowedAmount, legs, tokensByAddress, tokenUsdPricesWad } = params;
+  if (borrowedAmount <= 0n || legs.length === 0) {
+    return {
+      totalFeesInBorrowEstimate: 0n,
+      perLegFeeEstimates: [],
+      basis: "rough-borrow-notional-estimate",
+      approximationNote: `${FEE_APPROX_NOTE_PREFIX}No quoted legs available.`
+    };
+  }
+
+  const borrowAsset = params.borrowAsset ?? legs[0]!.tokenIn;
+  const borrowCfg = tokensByAddress?.get(borrowAsset.toLowerCase());
+  const borrowUsdPrice = tokenUsdPricesWad?.get(borrowAsset.toLowerCase());
+  const lastLeg = legs[legs.length - 1]!;
+  const routeClosesInBorrow =
+    addressesEqual(lastLeg.tokenOut, borrowAsset) && lastLeg.amountOut > 0n;
+
+  const perLegFeeEstimates: LegFeeAttribution[] = [];
+  let totalFeesInBorrowEstimate = 0n;
+  let usedQuoteImplied = false;
+  let usedRoughFallback = false;
+
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i]!;
+    const feeTierPpm =
+      leg.feeTierPpm !== undefined
+        ? Math.max(0, Math.min(1_000_000, Math.trunc(leg.feeTierPpm)))
+        : Math.max(0, Math.min(10_000, Math.trunc(leg.feeBps))) * 100;
+    const feeInTokenIn = (leg.amountIn * BigInt(feeTierPpm)) / 1_000_000n;
+    const inCfg = tokensByAddress?.get(leg.tokenIn.toLowerCase());
+    const tokenInSymbol = inCfg?.symbol ?? leg.tokenIn.slice(0, 8);
+    const inUsdPrice = tokenUsdPricesWad?.get(leg.tokenIn.toLowerCase());
+
+    let feeInBorrowAssetEstimate: bigint;
+    let conversionSource: LegFeeAttribution["conversionSource"];
+
+    if (addressesEqual(leg.tokenIn, borrowAsset)) {
+      feeInBorrowAssetEstimate = feeInTokenIn;
+      conversionSource = "same-as-borrow-asset";
+    } else if (
+      inCfg &&
+      borrowCfg &&
+      inUsdPrice !== undefined &&
+      borrowUsdPrice !== undefined &&
+      inUsdPrice > 0n &&
+      borrowUsdPrice > 0n
+    ) {
+      const inScale = 10n ** BigInt(inCfg.decimals);
+      const borrowScale = 10n ** BigInt(borrowCfg.decimals);
+      feeInBorrowAssetEstimate =
+        (feeInTokenIn * inUsdPrice * borrowScale) / (inScale * borrowUsdPrice);
+      conversionSource = "chainlink-usd-conversion";
+    } else if (routeClosesInBorrow && feeTierPpm < 1_000_000 && leg.amountIn > 0n) {
+      // Telescopes final quoted exit value along the remaining path to convert intermediate leg fee
+      // without hardcoding borrowAmount on illiquid hops (estimate only when oracle prices are absent).
+      feeInBorrowAssetEstimate =
+        (lastLeg.amountOut * BigInt(feeTierPpm)) / BigInt(1_000_000 - feeTierPpm);
+      conversionSource = "downstream-quote-implied";
+      usedQuoteImplied = true;
+    } else {
+      feeInBorrowAssetEstimate = (borrowedAmount * BigInt(feeTierPpm)) / 1_000_000n;
+      conversionSource = "rough-borrow-notional-fallback";
+      usedRoughFallback = true;
+    }
+
+    totalFeesInBorrowEstimate += feeInBorrowAssetEstimate;
+    perLegFeeEstimates.push({
+      legIndex: leg.legIndex,
+      dex: leg.dex,
+      tokenIn: leg.tokenIn,
+      tokenInSymbol,
+      feeBps: leg.feeBps,
+      feeTierPpm,
+      feeInTokenIn,
+      feeInBorrowAssetEstimate,
+      conversionSource
+    });
+  }
+
+  const basis: DexFeeAttributionBasis = usedRoughFallback
+    ? "rough-borrow-notional-estimate"
+    : usedQuoteImplied
+      ? "per-leg-quote-implied"
+      : "per-leg-oracle-converted";
+
+  const basisDetail =
+    basis === "per-leg-oracle-converted"
+      ? "Estimated per hop in tokenIn units and converted to the borrow asset using validated Chainlink USD feeds."
+      : basis === "per-leg-quote-implied"
+        ? "Rough estimate converted via downstream executable quote rates (oracle prices unavailable for at least one leg)."
+        : "Rough borrow-notional fallback estimate applied across hops without oracle conversion.";
+
+  return {
+    totalFeesInBorrowEstimate,
+    perLegFeeEstimates,
+    basis,
+    approximationNote: `${FEE_APPROX_NOTE_PREFIX}${basisDetail}`
+  };
 }
 
 export function buildLegDiagnostics(
@@ -225,8 +398,8 @@ export function buildLegDiagnostics(
 }
 
 const METHODOLOGY_NOTE =
-  "sizeDeteriorationBps compares the small-probe (1%) executable rate against the 100% full-size executable rate; " +
-  "it measures marginal size-induced deterioration and excludes pool fees or slippage already present at probe size.";
+  "sizeDeteriorationBps compares the small-probe (1%) executable rate against the 100% full-size executable rate " +
+  "(marginal size deterioration only). DEX fee attribution is an approximate per-leg estimate, never exact accounting.";
 
 export function buildRouteCostAttribution(params: {
   borrowedAmount: bigint;
@@ -239,6 +412,9 @@ export function buildRouteCostAttribution(params: {
   quoteFailureKind?: QuoteFailureKind;
   aaveLiquidityInsufficient?: boolean;
   aaveReserveNotReady?: boolean;
+  borrowAsset?: Address;
+  tokensByAddress?: ReadonlyMap<string, TokenConfig>;
+  tokenUsdPricesWad?: ReadonlyMap<string, bigint>;
 }): RouteCostAttribution {
   const {
     borrowedAmount,
@@ -249,9 +425,55 @@ export function buildRouteCostAttribution(params: {
     rejectionReasons
   } = params;
 
+  const feeTarget = targetQuote ?? probeQuote;
+  const feeAttribution = feeTarget
+    ? estimatePerLegDexFeesInBorrowAsset({
+        borrowedAmount: targetQuote ? borrowedAmount : probeQuote!.amountIn,
+        legs: feeTarget.legs,
+        ...(params.borrowAsset ? { borrowAsset: params.borrowAsset } : {}),
+        ...(params.tokensByAddress ? { tokensByAddress: params.tokensByAddress } : {}),
+        ...(params.tokenUsdPricesWad ? { tokenUsdPricesWad: params.tokenUsdPricesWad } : {})
+      })
+    : {
+        totalFeesInBorrowEstimate: 0n,
+        perLegFeeEstimates: [] as readonly LegFeeAttribution[],
+        basis: "rough-borrow-notional-estimate" as DexFeeAttributionBasis,
+        approximationNote: `${FEE_APPROX_NOTE_PREFIX}No quoted legs available.`
+      };
+
+  const dexFeesEstimate =
+    !targetQuote && probeQuote && probeQuote.amountIn > 0n
+      ? (feeAttribution.totalFeesInBorrowEstimate * borrowedAmount) / probeQuote.amountIn
+      : feeAttribution.totalFeesInBorrowEstimate;
+
+  const aavePremium = profitability?.flashLoanPremium ?? 0n;
+  const gasCostInQuote = profitability?.estimatedGasCostInQuote ?? 0n;
+  const slippageBufferLoss = targetQuote ? targetQuote.amountOut - targetQuote.minAmountOut : 0n;
+
   const causes: DiagnosticCause[] = [];
-  if (params.aaveReserveNotReady) causes.push("aave-reserve-not-ready");
-  if (params.aaveLiquidityInsufficient) causes.push("insufficient-liquidity");
+  if (params.aaveReserveNotReady) {
+    causes.push("aave-reserve-not-ready");
+    return {
+      borrowedAmount,
+      outcomeKind: "technical-failure",
+      dexFeesEstimate,
+      dexFeeAttributionBasis: feeAttribution.basis,
+      dexFeeApproximationNote: feeAttribution.approximationNote,
+      ...(feeAttribution.perLegFeeEstimates.length > 0
+        ? { perLegFeeEstimates: feeAttribution.perLegFeeEstimates }
+        : {}),
+      aavePremium,
+      gasCostInQuote,
+      slippageBufferLoss,
+      methodologyNote: METHODOLOGY_NOTE,
+      diagnosticSummary: "Aave V3 reserve is inactive, paused, frozen, or flash-loan disabled.",
+      diagnosticCauses: causes
+    };
+  }
+
+  if (params.aaveLiquidityInsufficient) {
+    causes.push("aave-insufficient-liquidity");
+  }
 
   for (const reason of rejectionReasons) {
     if (reason.includes("quote is stale") || reason.includes("quote timestamp")) {
@@ -262,32 +484,37 @@ export function buildRouteCostAttribution(params: {
     }
   }
 
-  const dexFeesEstimate = targetQuote
-    ? estimateCompoundedDexFees(borrowedAmount, targetQuote.legs)
-    : probeQuote
-      ? estimateCompoundedDexFees(borrowedAmount, probeQuote.legs)
-      : 0n;
-  const aavePremium = profitability?.flashLoanPremium ?? 0n;
-  const gasCostInQuote = profitability?.estimatedGasCostInQuote ?? 0n;
-  const slippageBufferLoss = targetQuote ? targetQuote.amountOut - targetQuote.minAmountOut : 0n;
-
-  // Handle technical quote failure cleanly without mislabelling RPC errors as liquidity exhaustion.
+  // Handle quote-time failure without misclassifying RPC errors or generic contract reverts as pool illiquidity.
   if (params.quoteFailureKind) {
     if (!causes.includes(params.quoteFailureKind)) {
       causes.push(params.quoteFailureKind);
     }
+    const isTechnical =
+      params.quoteFailureKind === "rpc-provider-error" ||
+      params.quoteFailureKind === "quote-contract-revert";
+    const summaryByKind: Record<QuoteFailureKind, string> = {
+      "rpc-provider-error":
+        "Quote could not be obtained due to an RPC, transport, or provider verification error.",
+      "quote-contract-revert":
+        "Quoter contract call reverted with a non-liquidity error during simulation.",
+      "insufficient-liquidity":
+        "AMM quote reverted or returned zero output, indicating insufficient executable pool liquidity."
+    };
+
     return {
       borrowedAmount,
-      outcomeKind: "technical-failure",
+      outcomeKind: isTechnical ? "technical-failure" : "market-rejection",
       dexFeesEstimate,
+      dexFeeAttributionBasis: feeAttribution.basis,
+      dexFeeApproximationNote: feeAttribution.approximationNote,
+      ...(feeAttribution.perLegFeeEstimates.length > 0
+        ? { perLegFeeEstimates: feeAttribution.perLegFeeEstimates }
+        : {}),
       aavePremium,
       gasCostInQuote,
       slippageBufferLoss,
       methodologyNote: METHODOLOGY_NOTE,
-      diagnosticSummary:
-        params.quoteFailureKind === "rpc-provider-error"
-          ? "Quote could not be obtained due to an RPC, transport, or provider verification error."
-          : "Quote reverted or returned zero output, indicating insufficient executable pool liquidity.",
+      diagnosticSummary: summaryByKind[params.quoteFailureKind],
       diagnosticCauses: causes
     };
   }
@@ -300,8 +527,18 @@ export function buildRouteCostAttribution(params: {
 
   if (probeQuote && probeQuote.amountIn > 0n && probeQuote.amountOut > 0n) {
     probeExtrapolatedReturn = (probeQuote.amountOut * borrowedAmount) / probeQuote.amountIn;
+    const probeFeeAttr = estimatePerLegDexFeesInBorrowAsset({
+      borrowedAmount: probeQuote.amountIn,
+      legs: probeQuote.legs,
+      ...(params.borrowAsset ? { borrowAsset: params.borrowAsset } : {}),
+      ...(params.tokensByAddress ? { tokensByAddress: params.tokensByAddress } : {}),
+      ...(params.tokenUsdPricesWad ? { tokenUsdPricesWad: params.tokenUsdPricesWad } : {})
+    });
+    const probeFeesAtTargetScale =
+      (probeFeeAttr.totalFeesInBorrowEstimate * borrowedAmount) / probeQuote.amountIn;
+
     spreadAndFeesDelta = probeExtrapolatedReturn - borrowedAmount;
-    rawSpreadEstimate = probeExtrapolatedReturn + dexFeesEstimate - borrowedAmount;
+    rawSpreadEstimate = probeExtrapolatedReturn + probeFeesAtTargetScale - borrowedAmount;
 
     if (targetQuote) {
       sizeDeteriorationLoss =
@@ -313,6 +550,10 @@ export function buildRouteCostAttribution(params: {
       const targetRateWad = (targetQuote.amountOut * WAD) / targetQuote.amountIn;
       sizeDeteriorationBps = computeSizeDeteriorationBps(probeRateWad, targetRateWad);
     }
+  } else if (targetQuote && targetQuote.amountIn > 0n) {
+    // Allow independent spread / fee attribution even when no probe quote was supplied.
+    spreadAndFeesDelta = targetQuote.amountOut - borrowedAmount;
+    rawSpreadEstimate = targetQuote.amountOut + dexFeesEstimate - borrowedAmount;
   }
 
   const isStaleFailure = causes.includes("stale-quote") || causes.includes("stale-block");
@@ -323,6 +564,11 @@ export function buildRouteCostAttribution(params: {
       ...(probeQuote ? { probeQuotedReturn: probeQuote.amountOut, probeAmountIn: probeQuote.amountIn } : {}),
       ...(probeExtrapolatedReturn !== undefined ? { probeExtrapolatedReturn } : {}),
       dexFeesEstimate,
+      dexFeeAttributionBasis: feeAttribution.basis,
+      dexFeeApproximationNote: feeAttribution.approximationNote,
+      ...(feeAttribution.perLegFeeEstimates.length > 0
+        ? { perLegFeeEstimates: feeAttribution.perLegFeeEstimates }
+        : {}),
       ...(rawSpreadEstimate !== undefined ? { rawSpreadEstimate } : {}),
       ...(spreadAndFeesDelta !== undefined ? { spreadAndFeesDelta } : {}),
       ...(sizeDeteriorationLoss !== undefined ? { sizeDeteriorationLoss } : {}),
@@ -336,12 +582,15 @@ export function buildRouteCostAttribution(params: {
     };
   }
 
-  // Non-contradictory causal attribution along the value waterfall:
-  // Raw Market Spread -> DEX Fees -> Size Deterioration -> Aave Premium -> Gas Cost -> Slippage Buffer.
-  if (rawSpreadEstimate !== undefined && spreadAndFeesDelta !== undefined) {
-    if (rawSpreadEstimate <= 0n) {
+  // Never classify Aave reserve insufficiency as a bad market spread.
+  if (
+    !params.aaveLiquidityInsufficient &&
+    rawSpreadEstimate !== undefined &&
+    spreadAndFeesDelta !== undefined
+  ) {
+    if (rawSpreadEstimate < 0n) {
       causes.push("bad-market-spread");
-    } else if (spreadAndFeesDelta <= 0n) {
+    } else if (spreadAndFeesDelta < 0n) {
       causes.push("dex-trading-fees");
     }
   }
@@ -365,8 +614,8 @@ export function buildRouteCostAttribution(params: {
 
   if (targetQuote && profitability && !profitability.isProfitable) {
     if (
-      targetQuote.amountOut > borrowedAmount &&
-      targetQuote.amountOut <= borrowedAmount + aavePremium
+      targetQuote.amountOut > borrowedAmount + minProfit &&
+      profitability.grossAfterRepayment <= minProfit
     ) {
       causes.push("aave-premium");
     } else if (
@@ -382,11 +631,7 @@ export function buildRouteCostAttribution(params: {
     }
   }
 
-  const outcomeKind: RouteOutcomeKind = params.accepted
-    ? "accepted"
-    : causes.includes("aave-reserve-not-ready")
-      ? "technical-failure"
-      : "market-rejection";
+  const outcomeKind: RouteOutcomeKind = params.accepted ? "accepted" : "market-rejection";
 
   const diagnosticSummary = params.accepted
     ? "Route remains profitable above minProfit even at worst-case slippage after Aave premium and gas."
@@ -400,6 +645,11 @@ export function buildRouteCostAttribution(params: {
     ...(probeQuote ? { probeQuotedReturn: probeQuote.amountOut, probeAmountIn: probeQuote.amountIn } : {}),
     ...(probeExtrapolatedReturn !== undefined ? { probeExtrapolatedReturn } : {}),
     dexFeesEstimate,
+    dexFeeAttributionBasis: feeAttribution.basis,
+    dexFeeApproximationNote: feeAttribution.approximationNote,
+    ...(feeAttribution.perLegFeeEstimates.length > 0
+      ? { perLegFeeEstimates: feeAttribution.perLegFeeEstimates }
+      : {}),
     ...(rawSpreadEstimate !== undefined ? { rawSpreadEstimate } : {}),
     ...(spreadAndFeesDelta !== undefined ? { spreadAndFeesDelta } : {}),
     ...(sizeDeteriorationLoss !== undefined ? { sizeDeteriorationLoss } : {}),

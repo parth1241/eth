@@ -113,6 +113,34 @@ interface ScreeningSizeSpec {
   amount: bigint;
 }
 
+/** Evaluates Aave reserve readiness and liquidity independently for any specific trade size. */
+export function validateAaveLiquidityForAmount(
+  aave: AaveReserveSnapshot,
+  amount: bigint
+): {
+  reserveReady: boolean;
+  liquidityAvailable: boolean;
+  failureReasons: string[];
+} {
+  const statusReasons: string[] = [];
+  if (!aave.reserveActive) statusReasons.push("Aave reserve is inactive");
+  if (aave.reserveFrozen) statusReasons.push("Aave reserve is frozen");
+  if (aave.reservePaused) statusReasons.push("Aave reserve is paused");
+  if (!aave.flashLoanEnabled) statusReasons.push("Aave flash loans disabled for reserve");
+
+  const liquidityAvailable = amount > 0n && aave.availableLiquidity >= amount;
+  const failureReasons = [...statusReasons];
+  if (!liquidityAvailable) {
+    failureReasons.push("Insufficient Aave reserve liquidity");
+  }
+
+  return {
+    reserveReady: statusReasons.length === 0,
+    liquidityAvailable,
+    failureReasons
+  };
+}
+
 function buildScreeningSizes(
   borrowAmount: bigint,
   customAmounts?: readonly bigint[]
@@ -326,7 +354,11 @@ export async function scanPinnedBlock(
   const verifiedPools =
     options.minPoolDepthUsdWad !== undefined
       ? rankedPools.filter(
-          (p) => p.normalizedDepthUsdWad === undefined || p.normalizedDepthUsdWad >= options.minPoolDepthUsdWad!
+          (p) =>
+            p.isDepthApproximation ||
+            p.dex === "uniswap-v3" ||
+            p.normalizedDepthUsdWad === undefined ||
+            p.normalizedDepthUsdWad >= options.minPoolDepthUsdWad!
         )
       : rankedPools;
 
@@ -344,13 +376,7 @@ export async function scanPinnedBlock(
     ...(options.discoveryBounds ? { bounds: options.discoveryBounds } : {})
   });
 
-  const aaveFailureReasons: string[] = [];
-  if (!aaveSnapshot.reserveActive) aaveFailureReasons.push("Aave reserve is inactive");
-  if (aaveSnapshot.reserveFrozen) aaveFailureReasons.push("Aave reserve is frozen");
-  if (aaveSnapshot.reservePaused) aaveFailureReasons.push("Aave reserve is paused");
-  if (!aaveSnapshot.flashLoanEnabled) aaveFailureReasons.push("Aave flash loans disabled for reserve");
-  if (!aaveSnapshot.requestedAmountAvailable) aaveFailureReasons.push("Insufficient Aave reserve liquidity");
-
+  const fullAaveCheck = validateAaveLiquidityForAmount(aaveSnapshot, options.borrowAmount);
   const screeningSizes = buildScreeningSizes(options.borrowAmount, options.screeningAmounts);
 
   interface PendingRouteEval {
@@ -378,7 +404,7 @@ export async function scanPinnedBlock(
     const batch = candidateRoutes.slice(i, i + ROUTE_CONCURRENCY);
     const batchResults = await Promise.all(
       batch.map(async (route): Promise<PendingRouteEval> => {
-        const rejectionReasons: string[] = [...aaveFailureReasons];
+        const rejectionReasons: string[] = [...fullAaveCheck.failureReasons];
         const sizeQuotes = await Promise.all(
           screeningSizes.map(async (spec) => {
             const quoted = await quoteRouteAtAmount({
@@ -471,11 +497,15 @@ export async function scanPinnedBlock(
 
   const evaluatedRoutes: EvaluatedRoute[] = pendingEvaluations.map((entry) => {
     const sizeEvaluations: TradeSizeEvaluation[] = entry.sizeQuotes.map((sq) => {
+      const sizeAaveCheck = validateAaveLiquidityForAmount(aaveSnapshot, sq.spec.amount);
       if (!sq.quote || sq.gasUnits === undefined || !sq.gasEstimationSource) {
-        const sizeReasons = [...aaveFailureReasons, sq.failureReason ?? "quote failed"];
+        const sizeReasons = [...sizeAaveCheck.failureReasons, sq.failureReason ?? "quote failed"];
         return {
           sizeLabel: sq.spec.label,
           tradeSizeAmount: sq.spec.amount,
+          aaveReserveReady: sizeAaveCheck.reserveReady,
+          aaveLiquidityAvailable: sizeAaveCheck.liquidityAvailable,
+          marketProfitable: false,
           isProfitable: false,
           rejectionReasons: sizeReasons,
           ...(sq.failureKind ? { quoteFailureKind: sq.failureKind } : {}),
@@ -519,11 +549,14 @@ export async function scanPinnedBlock(
           : undefined
       );
 
-      const sizeRejectionReasons = [...aaveFailureReasons, ...sizeProf.rejectionReasons];
+      const sizeRejectionReasons = [...sizeAaveCheck.failureReasons, ...sizeProf.rejectionReasons];
 
       return {
         sizeLabel: sq.spec.label,
         tradeSizeAmount: sq.spec.amount,
+        aaveReserveReady: sizeAaveCheck.reserveReady,
+        aaveLiquidityAvailable: sizeAaveCheck.liquidityAvailable,
+        marketProfitable: sizeProf.isProfitable,
         quotedReturn: sq.quote.amountOut,
         minQuotedReturn: sq.quote.minAmountOut,
         flashLoanPremium: sizeProf.flashLoanPremium,
@@ -535,7 +568,7 @@ export async function scanPinnedBlock(
         sizeDeteriorationBps,
         gasEstimationSource: sq.gasEstimationSource,
         legDiagnostics: sizeLegDiagnostics,
-        isProfitable: sizeProf.isProfitable && aaveFailureReasons.length === 0,
+        isProfitable: sizeProf.isProfitable && sizeAaveCheck.failureReasons.length === 0,
         rejectionReasons: sizeRejectionReasons
       };
     });
@@ -548,12 +581,11 @@ export async function scanPinnedBlock(
         minProfit,
         rejectionReasons: entry.rejectionReasons,
         quoteFailureKind: entry.targetFailureKind ?? "rpc-provider-error",
-        aaveLiquidityInsufficient: !aaveSnapshot.requestedAmountAvailable,
-        aaveReserveNotReady:
-          !aaveSnapshot.reserveActive ||
-          aaveSnapshot.reserveFrozen ||
-          aaveSnapshot.reservePaused ||
-          !aaveSnapshot.flashLoanEnabled
+        aaveLiquidityInsufficient: !fullAaveCheck.liquidityAvailable,
+        aaveReserveNotReady: !fullAaveCheck.reserveReady,
+        borrowAsset: borrowToken.address,
+        tokensByAddress,
+        ...(tokenUsdPricesWad ? { tokenUsdPricesWad } : {})
       });
       return {
         route: entry.route,
@@ -598,12 +630,11 @@ export async function scanPinnedBlock(
       profitability,
       minProfit,
       rejectionReasons,
-      aaveLiquidityInsufficient: !aaveSnapshot.requestedAmountAvailable,
-      aaveReserveNotReady:
-        !aaveSnapshot.reserveActive ||
-        aaveSnapshot.reserveFrozen ||
-        aaveSnapshot.reservePaused ||
-        !aaveSnapshot.flashLoanEnabled
+      aaveLiquidityInsufficient: !fullAaveCheck.liquidityAvailable,
+      aaveReserveNotReady: !fullAaveCheck.reserveReady,
+      borrowAsset: borrowToken.address,
+      tokensByAddress,
+      ...(tokenUsdPricesWad ? { tokenUsdPricesWad } : {})
     });
 
     return {

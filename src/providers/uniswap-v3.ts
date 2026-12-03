@@ -92,6 +92,29 @@ const uniswapV3PoolAbi = [
   },
   {
     type: "function",
+    name: "tickBitmap",
+    stateMutability: "view",
+    inputs: [{ name: "wordPosition", type: "int16" }],
+    outputs: [{ name: "", type: "uint256" }]
+  },
+  {
+    type: "function",
+    name: "ticks",
+    stateMutability: "view",
+    inputs: [{ name: "tick", type: "int24" }],
+    outputs: [
+      { name: "liquidityGross", type: "uint128" },
+      { name: "liquidityNet", type: "int128" },
+      { name: "feeGrowthOutside0X128", type: "uint256" },
+      { name: "feeGrowthOutside1X128", type: "uint256" },
+      { name: "tickCumulativeOutside", type: "int56" },
+      { name: "secondsPerLiquidityOutsideX128", type: "uint160" },
+      { name: "secondsOutside", type: "uint32" },
+      { name: "initialized", type: "bool" }
+    ]
+  },
+  {
+    type: "function",
     name: "slot0",
     stateMutability: "view",
     inputs: [],
@@ -184,8 +207,108 @@ export function getSqrtRatioAtTick(tick: number): bigint {
   return (ratio >> 32n) + (remainder === 0n ? 0n : 1n);
 }
 
+export interface V3InitializedTickInfo {
+  tick: number;
+  liquidityNet: bigint;
+}
+
+export interface V3BitmapInspection {
+  /** Initialized ticks <= current aligned tick, ordered nearest-first (descending). */
+  downwardTicks: readonly V3InitializedTickInfo[];
+  /** Initialized ticks > current aligned tick, ordered nearest-first (ascending). */
+  upwardTicks: readonly V3InitializedTickInfo[];
+  /** Lowest tick covered by the inspected bitmap words (used only if no downward tick bit is set). */
+  windowMinTick: number;
+  /** Highest tick covered by the inspected bitmap words (used only if no upward tick bit is set). */
+  windowMaxTick: number;
+}
+
+export interface V3DepthMetrics {
+  /** Single-tick mathematical virtual reserve x_v = L * 2^96 / sqrtPriceX96 (NOT real token0 reserve). */
+  virtualReserve0: bigint;
+  /** Single-tick mathematical virtual reserve y_v = L * sqrtPriceX96 / 2^96 (NOT real token1 reserve). */
+  virtualReserve1: bigint;
+  /** Backwards-compatible alias of virtualReserve0 (virtual single-tick approximation). */
+  approxVirtualReserve0: bigint;
+  /** Backwards-compatible alias of virtualReserve1 (virtual single-tick approximation). */
+  approxVirtualReserve1: bigint;
+  /** Grid-spacing window bounds derived strictly from pool.tickSpacing() (NOT initialized boundaries). */
+  gridSpacingLowerTick: number;
+  gridSpacingUpperTick: number;
+  /** Token capacities over the arbitrary grid-spacing window [gridLower, gridUpper] (approximation only). */
+  gridSpacingToken0Capacity: bigint;
+  gridSpacingToken1Capacity: bigint;
+  /** Nearest initialized lower tick resolved via tickBitmap(), if present in inspected words. */
+  initializedTickLower?: number;
+  /** Nearest initialized upper tick resolved via tickBitmap(), if present in inspected words. */
+  initializedTickUpper?: number;
+  /** Lower and upper bounds used for activeRangeToken0/1Capacity. */
+  activeBandLowerTick: number;
+  activeBandUpperTick: number;
+  /** True only when activeBandLowerTick & activeBandUpperTick match actual initialized tick boundaries. */
+  usesInitializedTickBounds: boolean;
+  /** Single active-band capacity [activeBandLowerTick, activeBandUpperTick] at current active liquidity. */
+  activeRangeToken0Capacity: bigint;
+  activeRangeToken1Capacity: bigint;
+  /** Bounded multi-tick capacity accumulated across initialized ticks via tickBitmap() + liquidityNet. */
+  multiTickToken0Capacity?: bigint;
+  multiTickToken1Capacity?: bigint;
+  depthBasis: "bitmap-multi-tick" | "bitmap-window-approximation" | "grid-spacing-approximation";
+  initializedTicksInspected: number;
+}
+
+/** Computes exact compressed tick word and bit position matching Uniswap V3 TickBitmap.sol. */
+export function tickToBitmapPosition(
+  tick: number,
+  tickSpacing: number
+): { compressed: number; wordPos: number; bitPos: number } {
+  if (!Number.isInteger(tick) || !Number.isInteger(tickSpacing) || tickSpacing <= 0) {
+    throw new Error(`Invalid tick (${tick}) or tickSpacing (${tickSpacing})`);
+  }
+  const compressed = Math.floor(tick / tickSpacing);
+  const wordPos = compressed >> 8;
+  const bitPos = compressed & 0xff;
+  return { compressed, wordPos, bitPos };
+}
+
+/** Extracts initialized tick indices (clamped strictly to [MIN_TICK, MAX_TICK]) from a uint256 tickBitmap word. */
+export function extractInitializedTicksFromWord(
+  word: bigint,
+  wordPos: number,
+  tickSpacing: number
+): number[] {
+  if (word <= 0n || tickSpacing <= 0) return [];
+  const ticks: number[] = [];
+  const baseCompressed = wordPos * 256;
+  for (let byteIdx = 0; byteIdx < 32; byteIdx++) {
+    const byteVal = Number((word >> BigInt(byteIdx * 8)) & 0xffn);
+    if (byteVal === 0) continue;
+    for (let bit = 0; bit < 8; bit++) {
+      if ((byteVal & (1 << bit)) !== 0) {
+        const bitPos = byteIdx * 8 + bit;
+        const tick = (baseCompressed + bitPos) * tickSpacing;
+        if (tick >= MIN_TICK && tick <= MAX_TICK) {
+          ticks.push(tick);
+        }
+      }
+    }
+  }
+  return ticks;
+}
+
+function amount0Delta(sqrtLower: bigint, sqrtUpper: bigint, liquidity: bigint): bigint {
+  if (liquidity <= 0n || sqrtUpper <= sqrtLower || sqrtLower <= 0n) return 0n;
+  return ((liquidity * (sqrtUpper - sqrtLower)) << 96n) / (sqrtUpper * sqrtLower);
+}
+
+function amount1Delta(sqrtLower: bigint, sqrtUpper: bigint, liquidity: bigint): bigint {
+  if (liquidity <= 0n || sqrtUpper <= sqrtLower) return 0n;
+  return (liquidity * (sqrtUpper - sqrtLower)) >> 96n;
+}
+
 /**
- * Approximates active-tick virtual reserves and active tick-spacing band capacities for a V3 pool.
+ * Separates Uniswap V3 virtual reserves, active tick-band capacity, grid-spacing geometry, and
+ * bounded multi-tick bitmap walk capacity using initialized ticks and `liquidityNet`.
  * Concentrated liquidity is NOT equivalent to constant-product reserves; QuoterV2 remains authoritative.
  */
 export function computeV3ActiveRangeMetrics(params: {
@@ -193,42 +316,252 @@ export function computeV3ActiveRangeMetrics(params: {
   sqrtPriceX96: bigint;
   currentTick: number;
   tickSpacing: number;
-}): {
-  approxVirtualReserve0: bigint;
-  approxVirtualReserve1: bigint;
-  activeRangeToken0Capacity: bigint;
-  activeRangeToken1Capacity: bigint;
-} {
-  const { liquidity, sqrtPriceX96, currentTick, tickSpacing } = params;
+  bitmapInspection?: V3BitmapInspection;
+}): V3DepthMetrics {
+  const { liquidity, sqrtPriceX96, currentTick, tickSpacing, bitmapInspection } = params;
   if (liquidity <= 0n || sqrtPriceX96 <= 0n || tickSpacing <= 0) {
     return {
+      virtualReserve0: 0n,
+      virtualReserve1: 0n,
       approxVirtualReserve0: 0n,
       approxVirtualReserve1: 0n,
+      gridSpacingLowerTick: MIN_TICK,
+      gridSpacingUpperTick: MAX_TICK,
+      gridSpacingToken0Capacity: 0n,
+      gridSpacingToken1Capacity: 0n,
+      activeBandLowerTick: MIN_TICK,
+      activeBandUpperTick: MAX_TICK,
+      usesInitializedTickBounds: false,
       activeRangeToken0Capacity: 0n,
-      activeRangeToken1Capacity: 0n
+      activeRangeToken1Capacity: 0n,
+      depthBasis: "grid-spacing-approximation",
+      initializedTicksInspected: 0
     };
   }
 
-  const approxVirtualReserve0 = (liquidity << 96n) / sqrtPriceX96;
-  const approxVirtualReserve1 = (liquidity * sqrtPriceX96) >> 96n;
+  const virtualReserve0 = (liquidity << 96n) / sqrtPriceX96;
+  const virtualReserve1 = (liquidity * sqrtPriceX96) >> 96n;
 
-  const tickLower = Math.max(MIN_TICK, Math.floor(currentTick / tickSpacing) * tickSpacing);
-  const tickUpper = Math.min(MAX_TICK, tickLower + tickSpacing);
-  const sqrtLower = getSqrtRatioAtTick(tickLower);
-  const sqrtUpper = getSqrtRatioAtTick(tickUpper);
+  const gridSpacingLowerTick = Math.max(MIN_TICK, Math.floor(currentTick / tickSpacing) * tickSpacing);
+  const gridSpacingUpperTick = Math.min(MAX_TICK, gridSpacingLowerTick + tickSpacing);
+  const sqrtGridLower = getSqrtRatioAtTick(gridSpacingLowerTick);
+  const sqrtGridUpper = getSqrtRatioAtTick(gridSpacingUpperTick);
 
-  const activeRangeToken0Capacity =
-    sqrtPriceX96 > sqrtLower && sqrtLower > 0n
-      ? ((liquidity * (sqrtPriceX96 - sqrtLower)) << 96n) / (sqrtPriceX96 * sqrtLower)
-      : 0n;
-  const activeRangeToken1Capacity =
-    sqrtUpper > sqrtPriceX96 ? (liquidity * (sqrtUpper - sqrtPriceX96)) >> 96n : 0n;
+  const gridSpacingToken0Capacity = amount0Delta(sqrtGridLower, sqrtPriceX96, liquidity);
+  const gridSpacingToken1Capacity = amount1Delta(sqrtPriceX96, sqrtGridUpper, liquidity);
+
+  if (!bitmapInspection) {
+    return {
+      virtualReserve0,
+      virtualReserve1,
+      approxVirtualReserve0: virtualReserve0,
+      approxVirtualReserve1: virtualReserve1,
+      gridSpacingLowerTick,
+      gridSpacingUpperTick,
+      gridSpacingToken0Capacity,
+      gridSpacingToken1Capacity,
+      activeBandLowerTick: gridSpacingLowerTick,
+      activeBandUpperTick: gridSpacingUpperTick,
+      usesInitializedTickBounds: false,
+      activeRangeToken0Capacity: gridSpacingToken0Capacity,
+      activeRangeToken1Capacity: gridSpacingToken1Capacity,
+      depthBasis: "grid-spacing-approximation",
+      initializedTicksInspected: 0
+    };
+  }
+
+  const downward = [...bitmapInspection.downwardTicks].sort((a, b) => b.tick - a.tick);
+  const upward = [...bitmapInspection.upwardTicks].sort((a, b) => a.tick - b.tick);
+
+  // Downward walk (token0 in -> price moves left across initialized ticks <= compressed * tickSpacing).
+  let downL = liquidity;
+  let downSqrtCursor = sqrtPriceX96;
+  let multiTick0 = 0n;
+  let activeBandLowerTick = Math.max(MIN_TICK, bitmapInspection.windowMinTick);
+  let initializedTickLower: number | undefined;
+  let activeRangeToken0Capacity: bigint | undefined;
+
+  for (const tInfo of downward) {
+    if (downL <= 0n) break;
+    const targetTick = Math.max(MIN_TICK, Math.min(MAX_TICK, tInfo.tick));
+    const sqrtTarget = getSqrtRatioAtTick(targetTick);
+    if (downSqrtCursor > sqrtTarget) {
+      multiTick0 += amount0Delta(sqrtTarget, downSqrtCursor, downL);
+      downSqrtCursor = sqrtTarget;
+    }
+    if (initializedTickLower === undefined) {
+      initializedTickLower = targetTick;
+      activeBandLowerTick = targetTick;
+      activeRangeToken0Capacity = multiTick0;
+    }
+    // Moving left across tickLower subtracts liquidityNet.
+    downL -= tInfo.liquidityNet;
+  }
+
+  if (activeRangeToken0Capacity === undefined) {
+    const windowSqrtLower = getSqrtRatioAtTick(activeBandLowerTick);
+    activeRangeToken0Capacity = amount0Delta(windowSqrtLower, sqrtPriceX96, liquidity);
+    multiTick0 = activeRangeToken0Capacity;
+  }
+
+  // Upward walk (token1 in -> price moves right across initialized ticks > compressed * tickSpacing).
+  let upL = liquidity;
+  let upSqrtCursor = sqrtPriceX96;
+  let multiTick1 = 0n;
+  let activeBandUpperTick = Math.min(MAX_TICK, bitmapInspection.windowMaxTick);
+  let initializedTickUpper: number | undefined;
+  let activeRangeToken1Capacity: bigint | undefined;
+
+  for (const tInfo of upward) {
+    if (upL <= 0n) break;
+    const targetTick = Math.max(MIN_TICK, Math.min(MAX_TICK, tInfo.tick));
+    const sqrtTarget = getSqrtRatioAtTick(targetTick);
+    if (sqrtTarget > upSqrtCursor) {
+      multiTick1 += amount1Delta(upSqrtCursor, sqrtTarget, upL);
+      upSqrtCursor = sqrtTarget;
+    }
+    if (initializedTickUpper === undefined) {
+      initializedTickUpper = targetTick;
+      activeBandUpperTick = targetTick;
+      activeRangeToken1Capacity = multiTick1;
+    }
+    // Moving right across tickUpper adds liquidityNet.
+    upL += tInfo.liquidityNet;
+  }
+
+  if (activeRangeToken1Capacity === undefined) {
+    const windowSqrtUpper = getSqrtRatioAtTick(activeBandUpperTick);
+    activeRangeToken1Capacity = amount1Delta(sqrtPriceX96, windowSqrtUpper, liquidity);
+    multiTick1 = activeRangeToken1Capacity;
+  }
+
+  const initializedTicksInspected = downward.length + upward.length;
+  const usesInitializedTickBounds =
+    initializedTickLower !== undefined && initializedTickUpper !== undefined;
+  const depthBasis: V3DepthMetrics["depthBasis"] =
+    initializedTicksInspected > 0 ? "bitmap-multi-tick" : "bitmap-window-approximation";
 
   return {
-    approxVirtualReserve0,
-    approxVirtualReserve1,
+    virtualReserve0,
+    virtualReserve1,
+    approxVirtualReserve0: virtualReserve0,
+    approxVirtualReserve1: virtualReserve1,
+    gridSpacingLowerTick,
+    gridSpacingUpperTick,
+    gridSpacingToken0Capacity,
+    gridSpacingToken1Capacity,
+    ...(initializedTickLower !== undefined ? { initializedTickLower } : {}),
+    ...(initializedTickUpper !== undefined ? { initializedTickUpper } : {}),
+    activeBandLowerTick,
+    activeBandUpperTick,
+    usesInitializedTickBounds,
     activeRangeToken0Capacity,
-    activeRangeToken1Capacity
+    activeRangeToken1Capacity,
+    multiTickToken0Capacity: multiTick0,
+    multiTickToken1Capacity: multiTick1,
+    depthBasis,
+    initializedTicksInspected
+  };
+}
+
+async function inspectV3BitmapDepth(
+  client: PublicClient,
+  poolAddress: Address,
+  currentTick: number,
+  tickSpacing: number,
+  blockNumber: bigint
+): Promise<V3BitmapInspection> {
+  const { compressed, wordPos } = tickToBitmapPosition(currentTick, tickSpacing);
+  const alignedTick = compressed * tickSpacing;
+  const minWord = Math.floor(MIN_TICK / tickSpacing) >> 8;
+  const maxWord = Math.floor(MAX_TICK / tickSpacing) >> 8;
+
+  const centerWord = await client.readContract({
+    address: poolAddress,
+    abi: uniswapV3PoolAbi,
+    functionName: "tickBitmap",
+    args: [wordPos],
+    blockNumber
+  });
+
+  const centerTicks = extractInitializedTicksFromWord(centerWord, wordPos, tickSpacing);
+  let rawLower = centerTicks.filter((t) => t <= alignedTick).sort((a, b) => b - a);
+  let rawUpper = centerTicks.filter((t) => t > alignedTick).sort((a, b) => a - b);
+
+  let lowestVisitedWord = wordPos;
+  let highestVisitedWord = wordPos;
+
+  const needPrevWord = rawLower.length === 0 && wordPos - 1 >= minWord;
+  const needNextWord = rawUpper.length === 0 && wordPos + 1 <= maxWord;
+
+  if (needPrevWord || needNextWord) {
+    const [prevWord, nextWord] = await Promise.all([
+      needPrevWord
+        ? client.readContract({
+            address: poolAddress,
+            abi: uniswapV3PoolAbi,
+            functionName: "tickBitmap",
+            args: [wordPos - 1],
+            blockNumber
+          })
+        : Promise.resolve(0n),
+      needNextWord
+        ? client.readContract({
+            address: poolAddress,
+            abi: uniswapV3PoolAbi,
+            functionName: "tickBitmap",
+            args: [wordPos + 1],
+            blockNumber
+          })
+        : Promise.resolve(0n)
+    ]);
+
+    if (needPrevWord) {
+      lowestVisitedWord = wordPos - 1;
+      rawLower = extractInitializedTicksFromWord(prevWord, wordPos - 1, tickSpacing)
+        .filter((t) => t <= alignedTick)
+        .sort((a, b) => b - a);
+    }
+    if (needNextWord) {
+      highestVisitedWord = wordPos + 1;
+      rawUpper = extractInitializedTicksFromWord(nextWord, wordPos + 1, tickSpacing)
+        .filter((t) => t > alignedTick)
+        .sort((a, b) => a - b);
+    }
+  }
+
+  const MAX_TICKS_PER_SIDE = 3;
+  const selectedLower = rawLower.slice(0, MAX_TICKS_PER_SIDE);
+  const selectedUpper = rawUpper.slice(0, MAX_TICKS_PER_SIDE);
+
+  const readTickInfo = async (tick: number): Promise<V3InitializedTickInfo | null> => {
+    const res = await client.readContract({
+      address: poolAddress,
+      abi: uniswapV3PoolAbi,
+      functionName: "ticks",
+      args: [tick],
+      blockNumber
+    });
+    const liquidityGross = res[0];
+    const liquidityNet = res[1];
+    const initialized = res[7];
+    if (!initialized || liquidityGross <= 0n) return null;
+    return { tick, liquidityNet };
+  };
+
+  const [lowerResolved, upperResolved] = await Promise.all([
+    Promise.all(selectedLower.map(readTickInfo)),
+    Promise.all(selectedUpper.map(readTickInfo))
+  ]);
+
+  const windowMinTick = Math.max(MIN_TICK, lowestVisitedWord * 256 * tickSpacing);
+  const windowMaxTick = Math.min(MAX_TICK, (highestVisitedWord * 256 + 255) * tickSpacing);
+
+  return {
+    downwardTicks: lowerResolved.filter((t): t is V3InitializedTickInfo => t !== null),
+    upwardTicks: upperResolved.filter((t): t is V3InitializedTickInfo => t !== null),
+    windowMinTick,
+    windowMaxTick
   };
 }
 
@@ -362,15 +695,28 @@ export async function discoverUniswapV3Pools(
       continue;
     }
 
+    const bitmapInspection = await inspectV3BitmapDepth(
+      client,
+      poolAddress,
+      currentTick,
+      tickSpacing,
+      blockNumber
+    );
     const metrics = computeV3ActiveRangeMetrics({
       liquidity,
       sqrtPriceX96,
       currentTick,
-      tickSpacing
+      tickSpacing,
+      bitmapInspection
     });
-    if (metrics.approxVirtualReserve0 <= 0n || metrics.approxVirtualReserve1 <= 0n) {
+    if (metrics.virtualReserve0 <= 0n || metrics.virtualReserve1 <= 0n) {
       continue;
     }
+
+    const depthLabel =
+      metrics.depthBasis === "bitmap-multi-tick"
+        ? `Inspected ${metrics.initializedTicksInspected} initialized ticks via tickBitmap/liquidityNet`
+        : "No initialized tick boundary found inside inspected bitmap window (approximation only)";
 
     pools.push({
       dex: "uniswap-v3",
@@ -384,14 +730,31 @@ export async function discoverUniswapV3Pools(
       rawLiquidityMetricKind: "v3-active-liquidity",
       liquidityMetric0: liquidity,
       liquidityMetric1: sqrtPriceX96,
-      effectiveReserve0: metrics.approxVirtualReserve0,
-      effectiveReserve1: metrics.approxVirtualReserve1,
+      effectiveReserve0: metrics.virtualReserve0,
+      effectiveReserve1: metrics.virtualReserve1,
+      v3VirtualReserve0: metrics.virtualReserve0,
+      v3VirtualReserve1: metrics.virtualReserve1,
       v3Tick: currentTick,
       v3TickSpacing: tickSpacing,
+      ...(metrics.initializedTickLower !== undefined
+        ? { v3InitializedTickLower: metrics.initializedTickLower }
+        : {}),
+      ...(metrics.initializedTickUpper !== undefined
+        ? { v3InitializedTickUpper: metrics.initializedTickUpper }
+        : {}),
       v3ActiveRangeToken0Capacity: metrics.activeRangeToken0Capacity,
       v3ActiveRangeToken1Capacity: metrics.activeRangeToken1Capacity,
+      ...(metrics.multiTickToken0Capacity !== undefined
+        ? { v3MultiTickToken0Capacity: metrics.multiTickToken0Capacity }
+        : {}),
+      ...(metrics.multiTickToken1Capacity !== undefined
+        ? { v3MultiTickToken1Capacity: metrics.multiTickToken1Capacity }
+        : {}),
+      v3DepthBasis: metrics.depthBasis,
+      v3BitmapTicksInspected: metrics.initializedTicksInspected,
+      isDepthApproximation: true,
       liquidityApproximationNote:
-        "Concentrated liquidity active-tick approximation; not guaranteed constant-product depth (QuoterV2 authoritative).",
+        `${depthLabel}; tickSpacing (${tickSpacing}) is not an initialized boundary; QuoterV2 remains authoritative.`,
       blockNumber
     });
   }

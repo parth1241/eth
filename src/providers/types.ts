@@ -30,21 +30,41 @@ export interface VerifiedPool {
   liquidityMetric0: bigint;
   /** Reserve1 (V2) or sqrtPriceX96 (V3). */
   liquidityMetric1: bigint;
-  /** Effective token0 depth in token0 base units (V2 constant-product reserve0; V3 active-tick APPROXIMATION ONLY). */
+  /** Effective token0 depth in token0 base units (V2 constant-product reserve0; V3 screening APPROXIMATION ONLY). */
   effectiveReserve0?: bigint;
-  /** Effective token1 depth in token1 base units (V2 constant-product reserve1; V3 active-tick APPROXIMATION ONLY). */
+  /** Effective token1 depth in token1 base units (V2 constant-product reserve1; V3 screening APPROXIMATION ONLY). */
   effectiveReserve1?: bigint;
+  /** Mathematical single-tick V3 virtual reserve x_v = L * 2^96 / sqrtPriceX96 (NOT real token balance). */
+  v3VirtualReserve0?: bigint;
+  /** Mathematical single-tick V3 virtual reserve y_v = L * sqrtPriceX96 / 2^96 (NOT real token balance). */
+  v3VirtualReserve1?: bigint;
   /** Uniswap V3 current tick from slot0(). */
   v3Tick?: number;
-  /** Uniswap V3 tick spacing from pool.tickSpacing(). */
+  /** Uniswap V3 pool tickSpacing grid parameter (NOT an initialized liquidity boundary). */
   v3TickSpacing?: number;
-  /** Approximate token0 sellable before leaving the active tick-spacing band [tickLower, tickUpper]. */
+  /** Nearest initialized tick <= currentTick discovered via tickBitmap(), if any in inspected words. */
+  v3InitializedTickLower?: number;
+  /** Nearest initialized tick > currentTick discovered via tickBitmap(), if any in inspected words. */
+  v3InitializedTickUpper?: number;
+  /** Active band token0 capacity (bounded by initialized tick when bitmap read succeeds, else grid/window approximation). */
   v3ActiveRangeToken0Capacity?: bigint;
-  /** Approximate token1 sellable before leaving the active tick-spacing band [tickLower, tickUpper]. */
+  /** Active band token1 capacity (bounded by initialized tick when bitmap read succeeds, else grid/window approximation). */
   v3ActiveRangeToken1Capacity?: bigint;
+  /** Bounded multi-tick token0 capacity accumulated across initialized ticks via tickBitmap() + ticks.liquidityNet. */
+  v3MultiTickToken0Capacity?: bigint;
+  /** Bounded multi-tick token1 capacity accumulated across initialized ticks via tickBitmap() + ticks.liquidityNet. */
+  v3MultiTickToken1Capacity?: bigint;
+  /** Records exact source of V3 depth calculation so approximations are never confused with exact reserves. */
+  v3DepthBasis?: "bitmap-multi-tick" | "bitmap-window-approximation" | "grid-spacing-approximation";
+  /** Number of initialized ticks inspected via tickBitmap() + ticks() during pool discovery. */
+  v3BitmapTicksInspected?: number;
   /** Explicitly flags whether reserve numbers are concentrated-liquidity approximations rather than constant-product depth. */
   liquidityApproximationNote?: string;
-  /** Chainlink-normalized approximate bottleneck USD depth scaled by 1e18 (screening hint only, not guaranteed executable depth). */
+  /** True when normalized depth is an approximation (e.g. V3 concentrated liquidity), false for V2 exact reserves. */
+  isDepthApproximation?: boolean;
+  /** Exact normalized depth basis used during pool ranking. */
+  normalizedDepthBasis?: "v2-reserves" | "v3-bitmap-multi-tick" | "v3-active-band" | "v3-virtual-reserves";
+  /** Normalized approximate bottleneck USD depth scaled by 1e18 (screening hint only, never authoritative depth). */
   normalizedDepthUsdWad?: bigint;
   blockNumber: bigint;
 }

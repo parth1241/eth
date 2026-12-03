@@ -11,7 +11,7 @@ const ATOKEN: Address = "0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c";
 const V3_USDC_WETH: Address = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640";
 const V2_USDC_WETH: Address = "0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc";
 
-function mockClientForScanner(): PublicClient {
+function mockClientForScanner(availableAaveLiquidity = 50_000_000_000_000n): PublicClient {
   return {
     getChainId: async () => 1,
     getBlockNumber: async () => 21_000_000n,
@@ -59,7 +59,7 @@ function mockClientForScanner(): PublicClient {
         };
       }
       if (functionName === "UNDERLYING_ASSET_ADDRESS") return ethereum.usdc;
-      if (functionName === "balanceOf") return 50_000_000_000_000n;
+      if (functionName === "balanceOf") return availableAaveLiquidity;
       throw new Error(`Unexpected readContract: ${address} ${functionName}`);
     }
   } as unknown as PublicClient;
@@ -759,6 +759,281 @@ describe("scanPinnedBlock", () => {
     expect(report.evaluatedRoutes.length).toBeGreaterThan(0);
     expect(report.acceptedCount).toBe(0);
     expect(report.evaluatedRoutes[0]!.rejectionReasons).toContain("quote block is stale");
+  });
+
+  it("validates Aave reserve liquidity independently per trade size and distinguishes Aave vs market failure", async () => {
+    // Available Aave USDC liquidity = 50,000 USDC; requested full target = 100,000 USDC.
+    const constrainedAaveClient = mockClientForScanner(50_000_000_000n);
+
+    const v3Provider: DexQuoteProvider = {
+      dexId: "uniswap-v3",
+      verifyDeployment: async () => ({
+        chainId: 1,
+        blockNumber: 21_000_000n,
+        dex: "uniswap-v3",
+        factory: canonicalProtocols.uniswapV3.factory,
+        router: canonicalProtocols.uniswapV3.swapRouter02,
+        quoter: canonicalProtocols.uniswapV3.quoterV2,
+        verifiedAtMs: 1_730_000_000_000
+      }),
+      discoverPools: async (_c, tokenA, tokenB, blockNumber): Promise<VerifiedPool[]> => {
+        if (
+          (addressesEqual(tokenA, ethereum.usdc) && addressesEqual(tokenB, canonicalProtocols.weth9)) ||
+          (addressesEqual(tokenB, ethereum.usdc) && addressesEqual(tokenA, canonicalProtocols.weth9))
+        ) {
+          return [{
+            dex: "uniswap-v3",
+            poolAddress: V3_USDC_WETH,
+            factory: canonicalProtocols.uniswapV3.factory,
+            routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+            token0: ethereum.usdc,
+            token1: canonicalProtocols.weth9,
+            feeTierPpm: 500,
+            feeBps: 5,
+            rawLiquidityMetricKind: "v3-active-liquidity",
+            liquidityMetric0: 1_000_000n,
+            liquidityMetric1: 1n,
+            v3ActiveRangeToken0Capacity: 100n, // deliberately tiny approx depth to verify V3 fee tiers are not discarded
+            v3ActiveRangeToken1Capacity: 100n,
+            isDepthApproximation: true,
+            blockNumber
+          }];
+        }
+        return [];
+      },
+      quoteExactInput: async (_c, pool, req) => {
+        const out = (req.amountIn * 33n * 10n ** 18n) / 100_000_000_000n;
+        return {
+          chainId: 1,
+          blockNumber: req.blockNumber,
+          blockTimestampSec: req.blockTimestampSec,
+          quotedAtMs: req.nowMs ?? 1_730_000_000_000,
+          routeId: req.routeId,
+          legIndex: req.legIndex,
+          dex: "uniswap-v3",
+          poolAddress: pool.poolAddress,
+          routerAddress: pool.routerAddress,
+          tokenIn: req.tokenIn,
+          tokenOut: req.tokenOut,
+          amountIn: req.amountIn,
+          amountOut: out,
+          minAmountOut: (out * (10_000n - req.slippageBps)) / 10_000n,
+          slippageBps: req.slippageBps,
+          poolFeeIncludedInOutput: true,
+          feeTierPpm: 500,
+          feeBps: 5,
+          gasEstimate: 140_000n
+        };
+      }
+    };
+
+    const v2Provider: DexQuoteProvider = {
+      dexId: "uniswap-v2",
+      verifyDeployment: async () => ({
+        chainId: 1,
+        blockNumber: 21_000_000n,
+        dex: "uniswap-v2",
+        factory: canonicalProtocols.uniswapV2.factory,
+        router: canonicalProtocols.uniswapV2.router02,
+        verifiedAtMs: 1_730_000_000_000
+      }),
+      discoverPools: async (_c, tokenA, tokenB, blockNumber): Promise<VerifiedPool[]> => {
+        if (
+          (addressesEqual(tokenA, ethereum.usdc) && addressesEqual(tokenB, canonicalProtocols.weth9)) ||
+          (addressesEqual(tokenB, ethereum.usdc) && addressesEqual(tokenA, canonicalProtocols.weth9))
+        ) {
+          return [{
+            dex: "uniswap-v2",
+            poolAddress: V2_PAIR_ADDR,
+            factory: canonicalProtocols.uniswapV2.factory,
+            routerAddress: canonicalProtocols.uniswapV2.router02,
+            token0: ethereum.usdc,
+            token1: canonicalProtocols.weth9,
+            feeBps: 30,
+            rawLiquidityMetricKind: "v2-reserves",
+            liquidityMetric0: 500_000_000_000n,
+            liquidityMetric1: 166n * 10n ** 18n,
+            effectiveReserve0: 500_000_000_000n,
+            effectiveReserve1: 166n * 10n ** 18n,
+            isDepthApproximation: false,
+            blockNumber
+          }];
+        }
+        return [];
+      },
+      quoteExactInput: async (_c, pool, req) => {
+        // V2 exit leg makes 1% and 100% profitable (+1% gross) if it's WETH->USDC, except at 10% (3.3 WETH) make it lose money
+        // so we verify independent marketProfitable vs aaveLiquidityAvailable across all 3 sizes!
+        let out: bigint;
+        if (addressesEqual(req.tokenIn, canonicalProtocols.weth9)) {
+          const isTenPctSize = req.amountIn === 3_300_000_000_000_000_000n;
+          out = isTenPctSize
+            ? (req.amountIn * 95_000_000_000n) / (33n * 10n ** 18n) // unprofitable at 10%
+            : (req.amountIn * 101_000_000_000n) / (33n * 10n ** 18n); // profitable at 1% & 100%
+        } else {
+          out = (req.amountIn * 30n * 10n ** 18n) / 100_000_000_000n;
+        }
+        return {
+          chainId: 1,
+          blockNumber: req.blockNumber,
+          blockTimestampSec: req.blockTimestampSec,
+          quotedAtMs: req.nowMs ?? 1_730_000_000_000,
+          routeId: req.routeId,
+          legIndex: req.legIndex,
+          dex: "uniswap-v2",
+          poolAddress: pool.poolAddress,
+          routerAddress: pool.routerAddress,
+          tokenIn: req.tokenIn,
+          tokenOut: req.tokenOut,
+          amountIn: req.amountIn,
+          amountOut: out,
+          minAmountOut: (out * (10_000n - req.slippageBps)) / 10_000n,
+          slippageBps: req.slippageBps,
+          poolFeeIncludedInOutput: true,
+          feeBps: 30,
+          gasEstimate: 110_000n
+        };
+      }
+    };
+
+    const report = await scanPinnedBlock(constrainedAaveClient, {
+      borrowAsset: ethereum.usdc,
+      borrowAmount: 100_000_000_000n,
+      tokens,
+      providers: [v3Provider, v2Provider],
+      // Even with minPoolDepthUsdWad at $10k, V3 pool with tiny approx band depth is NOT discarded!
+      minPoolDepthUsdWad: 10_000n * 10n ** 18n,
+      maxFeePerGasWei: 1_000_000_000n,
+      minProfit: 0n,
+      nowMs: 1_730_000_000_000
+    });
+
+    expect(report.verifiedPools).toHaveLength(2);
+    expect(report.acceptedCount).toBe(0);
+
+    const v3ToV2 = report.evaluatedRoutes.find((r) => r.route.id.startsWith("cross:USDC->WETH(uniswap-v3"))!;
+    expect(v3ToV2).toBeDefined();
+    expect(v3ToV2.accepted).toBe(false);
+    expect(v3ToV2.diagnostics?.diagnosticCauses).toContain("aave-insufficient-liquidity");
+    expect(v3ToV2.diagnostics?.diagnosticCauses).not.toContain("bad-market-spread");
+
+    const size1 = v3ToV2.sizeEvaluations![0]!;
+    const size10 = v3ToV2.sizeEvaluations![1]!;
+    const size100 = v3ToV2.sizeEvaluations![2]!;
+
+    // 1% (1,000 USDC <= 50,000 USDC): Aave available & market profitable -> valid!
+    expect(size1.sizeLabel).toBe("1%");
+    expect(size1.aaveLiquidityAvailable).toBe(true);
+    expect(size1.marketProfitable).toBe(true);
+    expect(size1.isProfitable).toBe(true);
+    expect(size1.rejectionReasons).toEqual([]);
+
+    // 10% (10,000 USDC <= 50,000 USDC): Aave available, rejected purely by market profitability!
+    expect(size10.sizeLabel).toBe("10%");
+    expect(size10.aaveLiquidityAvailable).toBe(true);
+    expect(size10.marketProfitable).toBe(false);
+    expect(size10.isProfitable).toBe(false);
+    expect(size10.rejectionReasons).not.toContain("Insufficient Aave reserve liquidity");
+
+    // 100% (100,000 USDC > 50,000 USDC): Market profitable, blocked specifically by Aave reserve liquidity!
+    expect(size100.sizeLabel).toBe("100%");
+    expect(size100.aaveLiquidityAvailable).toBe(false);
+    expect(size100.marketProfitable).toBe(true);
+    expect(size100.isProfitable).toBe(false);
+    expect(size100.rejectionReasons).toEqual(["Insufficient Aave reserve liquidity"]);
+
+    // Full V2->V3 route has negative market spread AND insufficient Aave liquidity: still never mislabels Aave insufficiency as bad-market-spread.
+    const v2ToV3 = report.evaluatedRoutes.find((r) => r.route.id.startsWith("cross:USDC->WETH(uniswap-v2"))!;
+    expect(v2ToV3.diagnostics?.diagnosticCauses).toContain("aave-insufficient-liquidity");
+    expect(v2ToV3.diagnostics?.diagnosticCauses).not.toContain("bad-market-spread");
+  });
+
+  it("distinguishes generic quote contract reverts (technical failure) from pool SPL liquidity exhaustion", async () => {
+    const revertV3: DexQuoteProvider = {
+      dexId: "uniswap-v3",
+      verifyDeployment: async () => ({
+        chainId: 1,
+        blockNumber: 21_000_000n,
+        dex: "uniswap-v3",
+        factory: canonicalProtocols.uniswapV3.factory,
+        router: canonicalProtocols.uniswapV3.swapRouter02,
+        quoter: canonicalProtocols.uniswapV3.quoterV2,
+        verifiedAtMs: 1_730_000_000_000
+      }),
+      discoverPools: async (_c, tokenA, tokenB, blockNumber): Promise<VerifiedPool[]> => {
+        if (
+          (addressesEqual(tokenA, ethereum.usdc) && addressesEqual(tokenB, canonicalProtocols.weth9)) ||
+          (addressesEqual(tokenB, ethereum.usdc) && addressesEqual(tokenA, canonicalProtocols.weth9))
+        ) {
+          return [
+            {
+              dex: "uniswap-v3",
+              poolAddress: V3_USDC_WETH,
+              factory: canonicalProtocols.uniswapV3.factory,
+              routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+              token0: ethereum.usdc,
+              token1: canonicalProtocols.weth9,
+              feeTierPpm: 500,
+              feeBps: 5,
+              blockNumber,
+              liquidityMetric0: 1_000n,
+              liquidityMetric1: 1n
+            },
+            {
+              dex: "uniswap-v3",
+              poolAddress: "0xE0554a476A092703abdB3Ef35c80e0D76d32939F",
+              factory: canonicalProtocols.uniswapV3.factory,
+              routerAddress: canonicalProtocols.uniswapV3.swapRouter02,
+              token0: ethereum.usdc,
+              token1: canonicalProtocols.weth9,
+              feeTierPpm: 100,
+              feeBps: 1,
+              blockNumber,
+              liquidityMetric0: 1_000n,
+              liquidityMetric1: 1n
+            }
+          ];
+        }
+        return [];
+      },
+      quoteExactInput: async (_c, pool) => {
+        if (pool.feeTierPpm === 500) {
+          throw new Error("ContractFunctionRevertedError: execution reverted with reason STF");
+        }
+        throw new Error("ExecutionRevertedError: SPL");
+      }
+    };
+
+    const report = await scanPinnedBlock(mockClientForScanner(), {
+      borrowAsset: ethereum.usdc,
+      borrowAmount: 100_000_000_000n,
+      tokens,
+      providers: [revertV3],
+      discoveryBounds: {
+        requireDistinctDexForCrossDex: false,
+        maxPoolsPerPair: 4,
+        maxCrossDexRoutes: 4,
+        maxTriangularRoutes: 0
+      },
+      nowMs: 1_730_000_000_000
+    });
+
+    const revertRoutes = report.evaluatedRoutes.filter((r) =>
+      r.diagnostics?.diagnosticCauses.includes("quote-contract-revert")
+    );
+    const splRoutes = report.evaluatedRoutes.filter((r) =>
+      r.diagnostics?.diagnosticCauses.includes("insufficient-liquidity")
+    );
+    expect(revertRoutes.length).toBeGreaterThan(0);
+    expect(splRoutes.length).toBeGreaterThan(0);
+    for (const rr of revertRoutes) {
+      expect(rr.diagnostics?.outcomeKind).toBe("technical-failure");
+      expect(rr.diagnostics?.diagnosticCauses).not.toContain("insufficient-liquidity");
+    }
+    for (const sr of splRoutes) {
+      expect(sr.diagnostics?.outcomeKind).toBe("market-rejection");
+      expect(sr.diagnostics?.diagnosticCauses).not.toContain("quote-contract-revert");
+    }
   });
 });
 

@@ -108,6 +108,8 @@ describe("TelemetryStore and Dashboard HTTP server", () => {
       expect(html).toContain("Individual Swap-Leg Diagnostics");
       expect(html).toContain("MARKET REJECTED");
       expect(html).toContain("TECH FAILURE");
+      expect(html).toContain("AAVE LIQUIDITY");
+      expect(html).toContain("Estimated DEX Trading Fees (Approx.,");
       expect(html).toContain("formatUsd");
 
       const statusBefore = (await (await fetch(`${baseUrl}/api/status`)).json()) as Record<string, unknown>;
